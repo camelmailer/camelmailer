@@ -435,6 +435,44 @@ async fn outgoing_messages_are_delivered_via_the_relay_and_webhooked() {
         hooks[0]["payload"]["message"]["rcpt_to"],
         "user@dest.example"
     );
+    // a message without a Message-ID header or tag carries explicit nulls
+    assert!(hooks[0]["payload"]["message"]["message_id"].is_null());
+    assert!(hooks[0]["payload"]["message"]["tag"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delivery_webhooks_carry_the_message_id_header_and_tag() {
+    let base = require_db!();
+    let pool = test_pool(&base).await;
+    let s = setup(pool).await;
+    let smtp = mock_smtp("250 Accepted").await;
+    let hook = mock_http(axum::http::StatusCode::OK).await;
+    s.store
+        .create_webhook(NewWebhook::all(s.server.id, "hook", &hook.url, false))
+        .await
+        .unwrap();
+
+    let mut message = outgoing_message(s.server.id, "user@dest.example");
+    message.raw_message =
+        b"Message-ID: <order-123.abc@mail.example>\r\nSubject: Pipeline\r\n\r\nHello.\r\n".to_vec();
+    message.tag = Some("order-confirmation".into());
+    s.sink.insert_message(&message).await.unwrap();
+
+    let worker = Worker::new(&worker_config(smtp.port), s.store.clone());
+    assert!(matches!(
+        worker.process_next().await.unwrap().unwrap(),
+        ProcessOutcome::Delivered { .. }
+    ));
+    worker.drain_webhooks().await.unwrap();
+
+    let hooks = hook.requests.lock().unwrap().clone();
+    assert_eq!(hooks.len(), 1);
+    assert_eq!(hooks[0]["event"], "MessageSent");
+    assert_eq!(
+        hooks[0]["payload"]["message"]["message_id"],
+        "order-123.abc@mail.example"
+    );
+    assert_eq!(hooks[0]["payload"]["message"]["tag"], "order-confirmation");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -631,6 +669,9 @@ async fn soft_failures_are_requeued_with_backoff_and_delayed_webhook() {
 
     let hooks = hook.requests.lock().unwrap().clone();
     assert_eq!(hooks[0]["event"], "MessageDelayed");
+    let message = &hooks[0]["payload"]["message"];
+    assert!(message.get("message_id").is_some());
+    assert!(message.get("tag").is_some());
 
     // nothing ready right now → the worker sees an empty queue
     assert!(worker.process_next().await.unwrap().is_none());
