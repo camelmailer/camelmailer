@@ -279,6 +279,8 @@ export function webhookSamplePayload(event: string): string {
             mail_from: "sender@yourdomain.com",
             scope: "outgoing",
             bounce: false,
+            message_id: "original@example.com",
+            tag: null,
           },
           details: SAMPLE_DETAILS[event] ?? "Test delivery",
         })

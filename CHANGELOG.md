@@ -15,6 +15,16 @@ integration tests) is green.
 
 ## [Unreleased]
 
+### Added
+
+- **`message_id` and `tag` in the delivery-event webhooks.** `MessageSent`,
+  `MessageDelayed`, `MessageDeliveryFailed` and `MessageHeld` now carry the
+  message's `Message-ID` header (without angle brackets, as the bounce and
+  tracking events already do) and its tag under `payload.message`. A sender
+  that submits over SMTP gets no message id back, so this is the only way to
+  match these events to the message it sent without a lookup per message.
+  Both fields are additive and `null` when absent.
+
 ## [0.16.0] - 2026-11-15
 
 ### Added
