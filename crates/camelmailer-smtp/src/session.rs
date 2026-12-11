@@ -153,6 +153,8 @@ pub struct Session {
     /// A `Received-SPF:` header value computed by the server layer (envelope
     /// -From SPF evaluated against the client IP) and prepended to the stored
     /// message. `None` when SPF is not evaluated (record-only, never blocks).
+    /// Per transaction: cleared with the rest of the envelope, so one
+    /// message's verdict never reaches the next message on the connection.
     received_spf: Option<String>,
     helo_name: Option<String>,
     tls: bool,
@@ -255,6 +257,15 @@ impl Session {
         &self.recipients
     }
 
+    /// Whether the transaction has an incoming recipient (a route or a
+    /// return path), as opposed to only outgoing recipients relayed under a
+    /// credential.
+    pub fn has_incoming_recipients(&self) -> bool {
+        self.recipients
+            .iter()
+            .any(|recipient| recipient.kind != RecipientKind::Credential)
+    }
+
     pub fn mail_from(&self) -> Option<&str> {
         self.mail_from.as_deref()
     }
@@ -315,6 +326,7 @@ impl Session {
     fn transaction_reset(&mut self) {
         self.recipients.clear();
         self.mail_from = None;
+        self.received_spf = None;
         self.data = None;
         self.client_data_offset = 0;
         self.headers = None;

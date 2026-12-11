@@ -25,10 +25,15 @@ integration tests) is green.
   application usually connects from an address the sender domain's SPF
   record does not list (a private or container address), so outgoing mail
   carried a misleading `softfail` or `fail` header that receivers then saw.
-  Authenticated submissions are now neither checked nor stamped, as in
-  Postal, which never adds `Received-SPF` to submitted mail. Incoming mail
-  is checked and stamped as before. The verdict was informational only, so
-  nothing else changes.
+  A transaction whose recipients are all outgoing (relayed under an SMTP or
+  SMTP-IP credential) is now neither checked nor stamped, as in Postal, which
+  never adds `Received-SPF` to submitted mail. Incoming mail is checked and
+  stamped as before, including a transaction that mixes an incoming (route
+  or return-path) recipient with outgoing ones. The verdict now also belongs
+  to one transaction: it used to stay on the connection, so a submission
+  after an incoming message on the same connection carried that message's
+  `Received-SPF`, and a second incoming message reused the first one's
+  verdict. The verdict was informational only, so nothing else changes.
 
 ## [0.16.0] - 2026-11-15
 
