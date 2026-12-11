@@ -383,7 +383,8 @@ pub struct SmtpServer {
     sink: Arc<dyn MessageSink>,
     /// Optional inbound-SPF resolver. When set, each transaction's
     /// envelope-From is SPF-checked against the client IP and the verdict is
-    /// stamped as a `Received-SPF:` header on the stored message. Record-only
+    /// stamped as a `Received-SPF:` header on the stored message. Incoming
+    /// mail only: authenticated submissions are not checked. Record-only
     /// — SPF never rejects a message. `None` disables the check (the default,
     /// and what tests using `serve`/`serve_listeners` get); `run` wires the
     /// production hickory resolver in.
@@ -430,7 +431,7 @@ impl SmtpServer {
 
     /// Enable inbound SPF evaluation with the given resolver. Purely
     /// informational (a `Received-SPF:` header on the stored message); it
-    /// never blocks or rejects mail.
+    /// never blocks or rejects mail, and skips authenticated submissions.
     pub fn with_spf_resolver(mut self, resolver: Arc<dyn camelmailer_core::SpfResolver>) -> Self {
         self.spf_resolver = Some(resolver);
         self
@@ -814,9 +815,14 @@ async fn drive_session<S: AsyncRead + AsyncWrite + Unpin>(
         let in_transaction = session.in_transaction();
         // Right before the client sends DATA (envelope complete), evaluate SPF
         // once so the verdict can be prepended to the stored message. Skipped
-        // when SPF is disabled or the transaction never reached RCPT TO.
+        // when SPF is disabled or the transaction never reached RCPT TO, and
+        // for authenticated submissions (an SMTP or SMTP-IP credential): those
+        // are outgoing mail from our own users, often from private addresses
+        // the sender's SPF record never lists, so a verdict would only be a
+        // misleading softfail/fail on mail we are about to sign and relay.
+        // Postal never stamps Received-SPF on submitted mail either.
         if !spf_evaluated && session.state() == State::RcptToReceived && is_data_command(&line) {
-            if let Some(spf) = spf {
+            if let Some(spf) = spf.filter(|_| session.credential().is_none()) {
                 evaluate_inbound_spf(session, spf).await;
             }
             spf_evaluated = true;

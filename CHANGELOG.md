@@ -15,6 +15,21 @@ integration tests) is green.
 
 ## [Unreleased]
 
+### Fixed
+
+- **No SPF check or `Received-SPF` header on authenticated SMTP submissions
+  (Postal compatibility).** The SMTP server evaluated the envelope sender's
+  SPF policy against the client IP for every message, and stamped the
+  verdict as a `Received-SPF:` header, including mail submitted with an SMTP
+  credential or from an SMTP-IP credential's network. A submitting
+  application usually connects from an address the sender domain's SPF
+  record does not list (a private or container address), so outgoing mail
+  carried a misleading `softfail` or `fail` header that receivers then saw.
+  Authenticated submissions are now neither checked nor stamped, as in
+  Postal, which never adds `Received-SPF` to submitted mail. Incoming mail
+  is checked and stamped as before. The verdict was informational only, so
+  nothing else changes.
+
 ## [0.16.0] - 2026-11-15
 
 ### Added
