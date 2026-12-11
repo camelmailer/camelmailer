@@ -24,5 +24,5 @@ pub use signer::Signer;
 pub use smtp_client::SendOutcome;
 pub use worker::{
     choose_source_address, shutdown_signal, LoopFailed, ProcessOutcome, Released, WebhookOutcome,
-    Worker, HEARTBEAT_INTERVAL,
+    Worker, DEVELOPMENT_MODE_HOLD_DETAILS, HEARTBEAT_INTERVAL,
 };
