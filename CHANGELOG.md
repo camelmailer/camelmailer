@@ -15,6 +15,31 @@ integration tests) is green.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Development-mode servers hold outgoing mail (Postal compatibility).** A
+  server's `Development` mode (shown as "Sandbox" in the dashboard) was
+  stored but never acted on, so its mail was delivered like a Live
+  server's. As in Postal, the worker now holds every outgoing message of a
+  Development server instead of sending it: the message gets a `Held`
+  delivery with the details "Server is in development mode.", its status
+  becomes `Held`, the queue row completes and the `MessageHeld` webhook
+  fires. The check runs after the suppression list, before tracking, DKIM
+  signing, IP-pool selection and warm-up, so held mail takes no warm-up
+  allowance. A retryable message (Pending, SoftFail or HardFail) retried
+  with `POST /api/v2/server/messages/{id}/retry` on a Development server is
+  held, where Postal would send it. Held messages can't be retried (409
+  `MessageNotRetryable`), and Camelmailer has no release of held mail, so
+  nothing it does sends a Development server's outgoing mail. Switching a
+  server to `Live` affects messages submitted or still queued after the
+  switch; mail already held must be submitted again. Unlike Postal, incoming
+  mail is not held. If the server cannot be read the message is retried
+  later rather than sent.
+
+  **Behaviour change:** Development servers, including the "development"
+  server that `auth.bootstrap_workspace` creates for new accounts, stop
+  delivering after this upgrade.
+
 ## [0.16.0] - 2026-11-15
 
 ### Added

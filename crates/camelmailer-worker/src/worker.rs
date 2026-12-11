@@ -263,6 +263,10 @@ const DELIVERY_STATS_DAYS: i64 = 400;
 /// How long the daily warm-up usage is kept.
 const WARMUP_USAGE_DAYS: i64 = 30;
 
+/// The `Held` delivery's details when a Development-mode server holds an
+/// outgoing message (Postal's wording).
+pub const DEVELOPMENT_MODE_HOLD_DETAILS: &str = "Server is in development mode.";
+
 /// How long the worker remembers which address sent an accepted message, so
 /// a feedback-loop complaint can be counted against it. Feedback loops
 /// report within hours to a few days.
@@ -1258,6 +1262,48 @@ impl Worker {
         .map_err(|e| sqlx::Error::Protocol(e.to_string()))?
         {
             let details = "recipient is on the suppression list";
+            let payload = self.message_payload(message, details);
+            let recorded = self
+                .sink
+                .record_outbound_delivery(
+                    message.server_id,
+                    message.id,
+                    queued.id,
+                    &self.worker_id,
+                    "Held",
+                    details,
+                    "",
+                    false,
+                    None,
+                    OutboundQueueAction::Complete,
+                    "MessageHeld",
+                    &payload,
+                )
+                .await?;
+            return Ok(self.recorded_outcome(recorded, message.id, ProcessOutcome::Held));
+        }
+
+        // A server in Development mode never delivers: like Postal, every
+        // outgoing message is held (delivery `Held`, `MessageHeld` webhook,
+        // queue row completed) once the suppression list has had its say.
+        // It runs before tracking, signing and source-address selection, so
+        // held mail takes no warm-up allowance and is never deferred for a
+        // pool. A retry queues the message again and is held again. A failed
+        // server lookup is an error (the row is retried later) rather than a
+        // send, so a Development server's mail cannot leak while the
+        // database is unhealthy.
+        let server = self
+            .store
+            .server_async(message.server_id)
+            .await
+            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+        if server.is_some_and(|server| server.mode == camelmailer_core::ServerMode::Development) {
+            let details = DEVELOPMENT_MODE_HOLD_DETAILS;
+            tracing::info!(
+                message_id = message.id,
+                server_id = message.server_id,
+                "server is in development mode, holding"
+            );
             let payload = self.message_payload(message, details);
             let recorded = self
                 .sink
