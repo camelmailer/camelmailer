@@ -11,9 +11,11 @@ yanked = "deny"
 # Advisories without a fixed release. Each entry names why it is accepted and
 # what clears it; review on every release.
 ignore = [
-    # rsa (Marvin timing side channel): no fixed release, 0.10 is a release
-    # candidate. Used for DKIM signing and JWT; revisit when rsa 0.10 ships.
-    { id = "RUSTSEC-2023-0071", reason = "no fixed rsa release yet" },
+    # rsa 0.9 (Marvin timing side channel), fixed in rsa 0.10. JWT verification
+    # uses rsa 0.10 since jsonwebtoken 12. The workspace still uses rsa 0.9
+    # directly (DKIM, webhooks, SAML) and webauthn-rs pulls it through
+    # crypto-glue 0.1. Clears when both move to rsa 0.10.
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 still used directly and by webauthn-rs" },
     # crypto-bigint 0.5 via webauthn-rs -> crypto-glue 0.1 -> elliptic-curve
     # 0.13. Clears when webauthn-rs moves to crypto-glue 0.2.
     { id = "RUSTSEC-2026-0387", reason = "pinned by webauthn-rs, no upgrade path" },
@@ -24,12 +26,6 @@ ignore = [
     # sqlx 0.8 for timestamp columns. Moving to jiff or time is its own change
     # and needs sqlx support; clears when chrono is gone from the tree.
     { id = "RUSTSEC-2026-0543", reason = "chrono used by sqlx 0.8 and all crates, migration planned separately" },
-    # curve25519-dalek 4.1.3 (AVX-512 backend miscomputes scalar
-    # multiplication) via jsonwebtoken 11 -> ed25519-dalek. In 4.1.x that
-    # backend is compiled only on nightly; every build here uses the stable
-    # toolchain pinned in rust-toolchain.toml, so the affected code is not in
-    # the binary. Clears with jsonwebtoken 12 (curve25519-dalek >= 5.1).
-    { id = "RUSTSEC-2026-0620", reason = "AVX-512 backend is nightly-only in 4.1.x, builds use stable" },
 ]
 
 [licenses]
