@@ -29,6 +29,7 @@ pub mod store;
 pub mod template;
 pub mod testing;
 pub mod token;
+pub mod track_proof;
 pub mod warmup;
 
 pub use admin_store::{
