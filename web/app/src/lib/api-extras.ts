@@ -3,7 +3,7 @@
 // Deliberately a separate file: new convenience functions land here so
 // parallel feature branches do not contend over api.ts.
 
-import { adminApi, serverApi, type Server } from "@/lib/api"
+import { adminApi, messagingAuth, serverApi, type Server, type ServerAuth } from "@/lib/api"
 
 // ------------------------------------------------- last active org
 
@@ -59,14 +59,14 @@ export function orgInitials(name: string): string {
 
 // ------------------------------------------------- onboarding data
 
-/// The first usable API credential key of a server, or null (no
-/// credential yet / none active).
-export async function firstApiCredentialKey(
+/// The messaging access of a server (`messagingAuth`), or null when it
+/// has no active API credential yet.
+export async function serverMessagingAuth(
   org: string,
   server: string,
-): Promise<string | null> {
+): Promise<ServerAuth | null> {
   const { credentials } = await adminApi.credentials(org, server).list()
-  return credentials.find((c) => c.type === "API" && !c.hold)?.key ?? null
+  return messagingAuth(credentials, org, server)
 }
 
 /// Total message count of a server via its own messaging API, or null
@@ -76,8 +76,8 @@ export async function serverTotalMessages(
   org: string,
   server: string,
 ): Promise<number | null> {
-  const key = await firstApiCredentialKey(org, server)
-  if (!key) return null
-  const { stats } = await serverApi(key).stats()
+  const auth = await serverMessagingAuth(org, server)
+  if (!auth) return null
+  const { stats } = await serverApi(auth).stats()
   return stats.total
 }

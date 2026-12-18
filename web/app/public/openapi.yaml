@@ -9,7 +9,7 @@ info:
 
     | Surface | Base path | Auth |
     |---|---|---|
-    | **Messaging** (send + read mail, streams, templates, stats) | `/api/v2/server` | `X-Server-API-Key` — an API credential of one mail server |
+    | **Messaging** (send + read mail, streams, templates, stats) | `/api/v2/server` | `X-Server-API-Key` (an API credential of one mail server), or a user session (`Authorization: Bearer` plus `X-CamelMailer-Server: {org}/{server}`), RBAC-scoped |
     | **Management** (organizations, servers, domains, credentials, …) | `/api/v2/admin` | `X-Admin-API-Key` (machine) or `Authorization: Bearer` (user session, RBAC-scoped) |
     | **Accounts** (login, sessions, 2FA, invitations, SSO) | `/api/v2/auth` | none / `Authorization: Bearer` |
 
@@ -285,11 +285,11 @@ paths:
   /api/v2/server/messages/bulk:
     post:
       tags: [Messages]
-      summary: Retry, release or delete many outgoing messages
+      summary: Retry, release, cancel or delete many outgoing messages
       description: |
         Give an `action` and either `ids` (at most 500) or a `filter` with a
         `status` the action applies to (`Pending`, `SoftFail`, `HardFail` for
-        `retry`; `Held` for `release` and `delete`). A filter request acts on
+        `retry`; `Held` for `release`, `cancel` and `delete`). A filter request acts on
         at most `limit` matching messages (1 to 500, default 500) in id order;
         when more match it answers `more: true` and `next_after_id`, to be sent
         back as `filter.after_id`. Each message is handled on its own and
@@ -307,7 +307,7 @@ paths:
               properties:
                 action:
                   type: string
-                  enum: [retry, release, delete]
+                  enum: [retry, release, cancel, delete]
                 ids:
                   type: array
                   maxItems: 500
@@ -327,6 +327,7 @@ paths:
                   default: 500
       responses:
         "200": { $ref: "#/components/responses/Success" }
+        "403": { $ref: "#/components/responses/Forbidden" }
         "422": { $ref: "#/components/responses/ValidationError" }
   /api/v2/server/messages/{id}:
     get:
@@ -348,6 +349,7 @@ paths:
       parameters: [{ $ref: "#/components/parameters/MessageId" }]
       responses:
         "200": { $ref: "#/components/responses/Success" }
+        "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409":
           description: |
@@ -378,10 +380,12 @@ paths:
       parameters: [{ $ref: "#/components/parameters/MessageId" }]
       responses:
         "200": { $ref: "#/components/responses/Success" }
+        "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409":
           description: |
-            `MessageNotRetryable` for a delivered, bounced or held message;
+            `MessageNotRetryable` for a delivered, bounced, held or
+            hold-cancelled message;
             `MessageContentPurged` when data retention removed its content.
           content:
             application/json:
@@ -399,12 +403,38 @@ paths:
       parameters: [{ $ref: "#/components/parameters/MessageId" }]
       responses:
         "200": { $ref: "#/components/responses/Success" }
+        "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409":
           description: |
             `MessageNotHeld` for a message that is not held;
             `MessageNotOutgoing` for an incoming message;
             `MessageContentPurged` when data retention removed its content.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+  /api/v2/server/messages/{id}/cancel:
+    post:
+      tags: [Messages]
+      summary: Cancel the hold on a held outgoing message
+      description: |
+        Settles a `Held` outgoing message without sending it, as Postal's
+        "Cancel hold". The message gets the status `HoldCancelled` and a
+        `HoldCancelled` delivery entry, stays in the history until data
+        retention removes it, and webhooks subscribed to
+        `MessageHoldCancelled` are called. This is final: release, delete
+        and retry refuse a cancelled message. Returns
+        `{ message, hold_cancelled: true }`.
+      security: [{ ServerApiKey: [] }]
+      parameters: [{ $ref: "#/components/parameters/MessageId" }]
+      responses:
+        "200": { $ref: "#/components/responses/Success" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: |
+            `MessageNotHeld` for a message that is not held (a cancelled
+            message included); `MessageNotOutgoing` for an incoming message.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorEnvelope" }
@@ -2822,7 +2852,9 @@ paths:
       description: >
         Each credential includes `last_used_at` — the last time it
         authenticated a request (API-key auth on the messaging API or
-        SMTP AUTH); null if never used.
+        SMTP AUTH); null if never used. For a viewer session `key` is null
+        on API and SMTP credentials: viewers do not see secrets (the
+        SMTP-IP address range stays visible).
       security: [{ AdminApiKey: [] }, { SessionToken: [] }]
       parameters:
         - { $ref: "#/components/parameters/Org" }
@@ -3032,7 +3064,7 @@ paths:
               properties:
                 event:
                   type: string
-                  enum: [MessageSent, MessageDelayed, MessageDeliveryFailed, MessageHeld, MessageBounced, MessageLoaded, MessageLinkClicked, MessageComplained]
+                  enum: [MessageSent, MessageDelayed, MessageDeliveryFailed, MessageHeld, MessageHoldCancelled, MessageBounced, MessageLoaded, MessageLinkClicked, MessageComplained]
       responses:
         "200": { $ref: "#/components/responses/Success" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -3914,7 +3946,21 @@ components:
       type: apiKey
       in: header
       name: X-Server-API-Key
-      description: An API credential of one mail server.
+      description: >-
+        An API credential of one mail server. Full access to that server's
+        messaging API. The dashboard uses the alternative below instead.
+    ServerSession:
+      type: apiKey
+      in: header
+      name: X-CamelMailer-Server
+      description: >-
+        `{organization permalink}/{server permalink}`, sent together with an
+        `Authorization: Bearer` user session instead of `X-Server-API-Key`.
+        Organization roles apply: every role reads; changing data (sending,
+        retry, release, cancel, delete, bulk actions, editing templates,
+        layouts, streams, subscribers and campaigns) needs `member` or
+        higher and answers 403 `Forbidden` to a viewer. Template rendering
+        stays open to viewers. A non-member gets 404.
     AdminApiKey:
       type: apiKey
       in: header
@@ -4343,7 +4389,14 @@ components:
         subject: { type: string, nullable: true }
         message_id: { type: string, nullable: true }
         tag: { type: string, nullable: true }
-        status: { type: string, nullable: true, example: Sent }
+        status:
+          type: string
+          nullable: true
+          example: Sent
+          description: >-
+            `Pending`, `Sent`, `SoftFail`, `HardFail`, `Held`,
+            `HoldCancelled` (a held message whose hold was cancelled; final,
+            never sent), `Bounced`, or `Processed` (incoming).
         bounce: { type: boolean }
         bounce_for_id:
           type: integer
@@ -4438,7 +4491,7 @@ components:
           description: Subscribed event names; empty = all events.
           items:
             type: string
-            enum: [MessageSent, MessageDelayed, MessageDeliveryFailed, MessageHeld, MessageBounced, MessageLoaded, MessageLinkClicked, MessageComplained]
+            enum: [MessageSent, MessageDelayed, MessageDeliveryFailed, MessageHeld, MessageHoldCancelled, MessageBounced, MessageLoaded, MessageLinkClicked, MessageComplained]
         headers:
           type: object
           description: |

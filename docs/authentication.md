@@ -170,6 +170,9 @@ A user's power inside an organization is its **membership role**:
 | Action | viewer | member | admin | owner |
 |---|---|---|---|---|
 | Read organizations, servers, resources, member list | ✅ | ✅ | ✅ | ✅ |
+| Read messages, deliveries and statistics in the dashboard | ✅ | ✅ | ✅ | ✅ |
+| See the secret key of an API or SMTP credential | | ✅ | ✅ | ✅ |
+| Send, retry, release, cancel or delete messages; edit templates, layouts, streams, subscribers, campaigns | | ✅ | ✅ | ✅ |
 | Manage server resources (domains, credentials, routes, webhooks, streams, templates, suppressions) | | ✅ | ✅ | ✅ |
 | Create/update/delete/suspend servers | | | ✅ | ✅ |
 | Manage members & invitations (non-owner roles) | | | ✅ | ✅ |
@@ -180,6 +183,12 @@ Additional rules:
 
 - **Global admins** (`admin: true` on the account) and the machine
   `X-Admin-API-Key` bypass RBAC entirely.
+- The messaging API (`/api/v2/server`) takes a user session too: send
+  `Authorization: Bearer` with `X-CamelMailer-Server: {org}/{server}`
+  instead of `X-Server-API-Key`. The dashboard does this, and the roles
+  above apply (a viewer gets `403` on anything that changes data). A server
+  API key keeps full access to its server. See
+  [sending](sending.md#who-may-change-messages).
 - Global resources (`/users`, `/ip_pools`, `/admin_api_keys`,
   `/auth_events`) are global-admin only.
 - Non-members receive the same `404` as for nonexistent organizations —

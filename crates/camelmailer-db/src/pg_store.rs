@@ -12,13 +12,13 @@ use async_trait::async_trait;
 use camelmailer_core::{
     auth, store, token, ActivityEvent, AdminApiKey, AdminStore, Campaign, CampaignStats,
     CampaignUpdate, Credential, CredentialType, DeliveryRecord, Domain, DomainOwner, HeldDeletion,
-    Id, IdempotencyLookup, IdempotencyRequest, IpAddress, IpPool, MessageFilter, MessageRecord,
-    MessageScope, MessageSink, NewCampaign, NewCredential, NewIpAddress, NewOrganization, NewRoute,
-    NewSenderAddress, NewServer, NewSuppression, NewUser, NewWebhook, Organization,
-    OutboundRelease, OutboundRetry, QueueMessagesOutcome, QueuedMessage, ResolvedRoute, Route,
-    RouteMode, SendOperationItem, SendOperationResult, SendPlanItem, SenderAddress, Server,
-    ServerMode, Store, StoreError, StoreSendOutcome, StoredSendResult, Subscription, Suppression,
-    TrackDomain, User, Webhook, RETRYABLE_OUTBOUND_STATUSES,
+    HoldCancellation, Id, IdempotencyLookup, IdempotencyRequest, IpAddress, IpPool, MessageFilter,
+    MessageRecord, MessageScope, MessageSink, NewCampaign, NewCredential, NewIpAddress,
+    NewOrganization, NewRoute, NewSenderAddress, NewServer, NewSuppression, NewUser, NewWebhook,
+    Organization, OutboundRelease, OutboundRetry, QueueMessagesOutcome, QueuedMessage,
+    ResolvedRoute, Route, RouteMode, SendOperationItem, SendOperationResult, SendPlanItem,
+    SenderAddress, Server, ServerMode, Store, StoreError, StoreSendOutcome, StoredSendResult,
+    Subscription, Suppression, TrackDomain, User, Webhook, RETRYABLE_OUTBOUND_STATUSES,
 };
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, QueryBuilder, Row, Transaction};
@@ -2672,6 +2672,17 @@ impl camelmailer_core::ServerStore for PgStore {
     ) -> Result<HeldDeletion, StoreError> {
         PgMessageSink::new(self.clone())
             .delete_held(server_id, message_id)
+            .await
+            .map_err(|e| StoreError::Other(e.to_string()))
+    }
+
+    async fn cancel_held_message(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<HoldCancellation, StoreError> {
+        PgMessageSink::new(self.clone())
+            .cancel_held(server_id, message_id)
             .await
             .map_err(|e| StoreError::Other(e.to_string()))
     }
@@ -5748,6 +5759,77 @@ impl PgMessageSink {
         Ok(OutboundRelease::Released(Box::new(
             message_record_from_row(&row),
         )))
+    }
+
+    /// Cancel the hold on a held outgoing message (Postal's `cancel_hold`).
+    /// In one tenant transaction, with the message row locked: the message
+    /// becomes `HoldCancelled`, a `HoldCancelled` delivery entry records it,
+    /// a queue row left over from an older worker is removed, and every
+    /// webhook subscribed to `MessageHoldCancelled` gets a request. The
+    /// message and its content stay until data retention removes them.
+    pub async fn cancel_held(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<HoldCancellation, sqlx::Error> {
+        let mut tx = self.store.pool.begin().await?;
+        set_tenant_context(&mut tx, server_id).await?;
+        let row = sqlx::query("SELECT scope, status FROM messages WHERE id = $1 FOR UPDATE")
+            .bind(message_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(HoldCancellation::NotFound);
+        };
+        if row.get::<String, _>("scope") != "outgoing" {
+            tx.commit().await?;
+            return Ok(HoldCancellation::Incoming);
+        }
+        let status: String = row.get("status");
+        if status != "Held" {
+            tx.commit().await?;
+            return Ok(HoldCancellation::NotHeld { status });
+        }
+        sqlx::query("DELETE FROM queued_messages WHERE message_id = $1 AND server_id = $2")
+            .bind(message_id)
+            .bind(server_id as i64)
+            .execute(&mut *tx)
+            .await?;
+        let row = sqlx::query(
+            "UPDATE messages SET status = $2, held = FALSE, last_delivery_attempt = now()
+             WHERE id = $1 RETURNING *",
+        )
+        .bind(message_id)
+        .bind(camelmailer_core::HOLD_CANCELLED_STATUS)
+        .fetch_one(&mut *tx)
+        .await?;
+        let record = message_record_from_row(&row);
+        sqlx::query(
+            "INSERT INTO deliveries (server_id, message_id, status, details, output, sent_with_ssl)
+             VALUES ($1, $2, $3, $4, '', FALSE)",
+        )
+        .bind(server_id as i64)
+        .bind(message_id)
+        .bind(camelmailer_core::HOLD_CANCELLED_STATUS)
+        .bind(camelmailer_core::HOLD_CANCELLED_DETAILS)
+        .execute(&mut *tx)
+        .await?;
+        // The same payload shape as the worker's delivery events.
+        let payload = serde_json::json!({
+            "message": {
+                "id": record.id,
+                "token": record.token,
+                "rcpt_to": record.rcpt_to,
+                "mail_from": record.mail_from,
+                "scope": record.scope,
+                "bounce": record.bounce,
+            },
+            "details": camelmailer_core::HOLD_CANCELLED_DETAILS,
+        });
+        enqueue_webhook_requests(&mut tx, server_id, "MessageHoldCancelled", &payload).await?;
+        tx.commit().await?;
+        Ok(HoldCancellation::Cancelled(Box::new(record)))
     }
 
     /// Delete a held outgoing message with everything recorded for it, the

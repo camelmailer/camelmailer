@@ -14,7 +14,7 @@
 
 import { type Role } from "@/lib/api"
 import { serverApiP1 } from "@/lib/api-p1"
-import { type WindowStats } from "@/lib/api"
+import { type ServerAuth, type WindowStats } from "@/lib/api"
 
 // --------------------------------------------------------- statistics
 
@@ -22,11 +22,11 @@ import { type WindowStats } from "@/lib/api"
  *  numbers — one call, includes the bounce breakdown when the server
  *  classified any). */
 export async function statsForRange(
-  key: string,
+  auth: ServerAuth,
   from: Date,
   to: Date,
 ): Promise<WindowStats> {
-  const { stats } = await serverApiP1(key).statsWindow(from, to)
+  const { stats } = await serverApiP1(auth).statsWindow(from, to)
   return stats
 }
 

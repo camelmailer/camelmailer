@@ -69,6 +69,30 @@ pub enum HeldDeletion {
     NotHeld { status: String },
 }
 
+/// What asking to cancel the hold on an outgoing message did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HoldCancellation {
+    /// The message is now `HoldCancelled`: it stays in the history with a
+    /// `HoldCancelled` delivery entry and is never sent.
+    Cancelled(Box<MessageRecord>),
+    /// No message of the server with that id.
+    NotFound,
+    /// An incoming message; only held outgoing mail is cancelled this way.
+    Incoming,
+    /// The message is not held.
+    NotHeld { status: String },
+}
+
+/// The status of an outgoing message whose hold was cancelled, and of the
+/// delivery entry recorded for it. Final: it is not delivered, not failed
+/// and not pending, and it cannot be released, deleted or retried.
+pub const HOLD_CANCELLED_STATUS: &str = "HoldCancelled";
+
+/// The details of the delivery entry a cancelled hold records (Postal's
+/// wording).
+pub const HOLD_CANCELLED_DETAILS: &str =
+    "The hold on this message has been removed without action.";
+
 /// Filter for listing messages (all fields optional). Pagination is applied
 /// by the handler; this only narrows the result set.
 #[derive(Debug, Clone, Default)]
@@ -150,9 +174,17 @@ pub struct DeliveryRecord {
 /// The delivery-attempt statuses the `deliveries.status` CHECK constraint
 /// permits. Shared by both store impls so an imported delivery is validated
 /// identically before it ever reaches the database.
-pub const DELIVERY_STATUSES: [&str; 5] = ["Sent", "SoftFail", "HardFail", "Held", "Bounced"];
+pub const DELIVERY_STATUSES: [&str; 6] = [
+    "Sent",
+    "SoftFail",
+    "HardFail",
+    "Held",
+    "Bounced",
+    "HoldCancelled",
+];
 
-/// Is `status` one of the five values the `deliveries.status` CHECK allows?
+/// Is `status` one of the [`DELIVERY_STATUSES`] the `deliveries.status`
+/// CHECK allows?
 pub fn is_valid_delivery_status(status: &str) -> bool {
     DELIVERY_STATUSES.contains(&status)
 }
@@ -883,6 +915,17 @@ pub trait ServerStore: Send + Sync {
         message_id: i64,
     ) -> Result<HeldDeletion, StoreError>;
 
+    /// Cancel the hold on a held outgoing message, as Postal's
+    /// `cancel_hold` does: the message becomes `HoldCancelled`, a
+    /// `HoldCancelled` delivery entry records it, and subscribed webhooks
+    /// get `MessageHoldCancelled`. The message stays in the history and is
+    /// never sent. Only `Held` outgoing messages.
+    async fn cancel_held_message(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<HoldCancellation, StoreError>;
+
     /// Ids of the server's outgoing messages with `status`, above
     /// `after_id`, ascending, at most `limit`. Feeds the bulk actions that
     /// work on everything matching a status.
@@ -1490,6 +1533,14 @@ impl ServerStore for crate::store::MemoryStore {
         message_id: i64,
     ) -> Result<HeldDeletion, StoreError> {
         Ok(self.delete_held(server_id, message_id))
+    }
+
+    async fn cancel_held_message(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<HoldCancellation, StoreError> {
+        Ok(self.cancel_hold(server_id, message_id))
     }
 
     async fn outgoing_message_ids(
@@ -3385,6 +3436,76 @@ mod tests {
                 .await
                 .unwrap(),
             vec![soft]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_hold_keeps_the_message_and_records_it() {
+        let store = MemoryStore::new();
+        let held = store.insert_message_record(queued(1, None)).id;
+        store.set_message_status(held, "Held");
+        let sent = store.insert_message_record(queued(1, None)).id;
+        store.set_message_status(sent, "Sent");
+
+        // another server does not reach it
+        assert_eq!(
+            store.cancel_held_message(2, held).await.unwrap(),
+            HoldCancellation::NotFound
+        );
+        assert_eq!(
+            store.cancel_held_message(1, sent).await.unwrap(),
+            HoldCancellation::NotHeld {
+                status: "Sent".into()
+            }
+        );
+        let HoldCancellation::Cancelled(record) = store.cancel_held_message(1, held).await.unwrap()
+        else {
+            panic!("a held message is cancelled");
+        };
+        assert_eq!(record.status, HOLD_CANCELLED_STATUS);
+        assert!(!record.held);
+        let deliveries = store.deliveries(1, held).await.unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].status, HOLD_CANCELLED_STATUS);
+        assert_eq!(
+            deliveries[0].details.as_deref(),
+            Some(HOLD_CANCELLED_DETAILS)
+        );
+
+        // final: not held any more, so it is neither cancelled again,
+        // released, deleted nor retried
+        let not_held = || HoldCancellation::NotHeld {
+            status: HOLD_CANCELLED_STATUS.into(),
+        };
+        assert_eq!(
+            store.cancel_held_message(1, held).await.unwrap(),
+            not_held()
+        );
+        assert_eq!(
+            store.release_held_message(1, held).await.unwrap(),
+            OutboundRelease::NotHeld {
+                status: HOLD_CANCELLED_STATUS.into()
+            }
+        );
+        assert_eq!(
+            store.delete_held_message(1, held).await.unwrap(),
+            HeldDeletion::NotHeld {
+                status: HOLD_CANCELLED_STATUS.into()
+            }
+        );
+        assert!(matches!(
+            store.retry_outbound_message(1, held).await.unwrap(),
+            OutboundRetry::NotRetryable { .. }
+        ));
+        assert!(store.message(1, held).await.unwrap().is_some());
+
+        let mut incoming = queued(1, None);
+        incoming.scope = MessageScope::Incoming;
+        let incoming = store.insert_message_record(incoming).id;
+        store.set_message_status(incoming, "Held");
+        assert_eq!(
+            store.cancel_held_message(1, incoming).await.unwrap(),
+            HoldCancellation::Incoming
         );
     }
 }

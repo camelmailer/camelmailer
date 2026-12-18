@@ -4,6 +4,7 @@ import {
   actionApplies,
   applicableIds,
   bulkSummary,
+  canChangeMessages,
   filterActionsFor,
   runFilterAction,
   type BulkMessagesRequest,
@@ -24,9 +25,11 @@ describe("actionApplies", () => {
     }
   })
 
-  it("releases and deletes held outgoing mail only", () => {
+  it("releases, cancels and deletes held outgoing mail only", () => {
     expect(actionApplies("release", message(1, "Held"))).toBe(true)
+    expect(actionApplies("cancel", message(1, "Held"))).toBe(true)
     expect(actionApplies("delete", message(1, "Held"))).toBe(true)
+    expect(actionApplies("cancel", message(1, "Sent"))).toBe(false)
     expect(actionApplies("release", message(1, "SoftFail"))).toBe(false)
     expect(actionApplies("delete", message(1, "Sent"))).toBe(false)
   })
@@ -34,6 +37,23 @@ describe("actionApplies", () => {
   it("never applies to incoming mail", () => {
     expect(actionApplies("release", message(1, "Held", "incoming"))).toBe(false)
     expect(actionApplies("retry", message(1, "SoftFail", "incoming"))).toBe(false)
+  })
+
+  it("treats a cancelled hold as final", () => {
+    for (const action of ["retry", "release", "cancel", "delete"] as const) {
+      expect(actionApplies(action, message(1, "HoldCancelled"))).toBe(false)
+    }
+  })
+})
+
+describe("canChangeMessages", () => {
+  it("lets members and above change messages, viewers not", () => {
+    for (const role of ["member", "admin", "owner", "root"]) {
+      expect(canChangeMessages(role)).toBe(true)
+    }
+    for (const role of ["viewer", null, undefined]) {
+      expect(canChangeMessages(role)).toBe(false)
+    }
   })
 })
 
@@ -46,9 +66,9 @@ describe("applicableIds", () => {
 })
 
 describe("filterActionsFor", () => {
-  it("offers retry for soft fails and release or delete for held mail", () => {
+  it("offers retry for soft fails and release, cancel or delete for held mail", () => {
     expect(filterActionsFor("SoftFail", "all")).toEqual(["retry"])
-    expect(filterActionsFor("Held", "outgoing")).toEqual(["release", "delete"])
+    expect(filterActionsFor("Held", "outgoing")).toEqual(["release", "cancel", "delete"])
     expect(filterActionsFor("Sent", "all")).toEqual([])
     expect(filterActionsFor("Held", "incoming")).toEqual([])
   })
@@ -59,6 +79,8 @@ describe("bulkSummary", () => {
     expect(bulkSummary("release", 3, 0)).toBe("Released 3 messages.")
     expect(bulkSummary("delete", 1, 2)).toBe("Deleted 1 message. 2 skipped.")
     expect(bulkSummary("retry", 0, 4)).toBe("No message was queued. 4 skipped.")
+    expect(bulkSummary("cancel", 2, 0)).toBe("Cancelled the hold on 2 messages.")
+    expect(bulkSummary("cancel", 0, 1)).toBe("No message was cancelled. 1 skipped.")
   })
 })
 

@@ -113,7 +113,9 @@ export function CodePanel() {
     enabled: open && endpoint.auth === "server" && !!org && !!server,
   })
   const apiKeys = useMemo(
-    () => (credentials.data?.credentials ?? []).filter((c) => c.type === "API" && !c.hold),
+    () => (credentials.data?.credentials ?? []).filter(
+        (c): c is typeof c & { key: string } => c.type === "API" && !c.hold && !!c.key,
+      ),
     [credentials.data],
   )
 

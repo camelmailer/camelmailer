@@ -18,7 +18,7 @@ opens and clicks are recorded is described in [Tracking](tracking.md).
 
 ## Event types
 
-Camelmailer fires eight events about the fate of outgoing messages. These
+Camelmailer fires nine events about the fate of outgoing messages. These
 names are the single source of truth (`WEBHOOK_EVENTS` in
 `camelmailer-core`); the API rejects any other value at registration
 time.
@@ -29,6 +29,7 @@ time.
 | `MessageDelayed` | A delivery attempt got a temporary (4xx) failure and the message is scheduled for another try. | `SoftFail` |
 | `MessageDeliveryFailed` | Delivery failed for good: a hard (5xx) rejection, or the retry attempts were exhausted. | `HardFail` |
 | `MessageHeld` | An outgoing message was held before sending. Today this fires when the recipient is on the server's [suppression list](suppressions.md). | `Held` |
+| `MessageHoldCancelled` | Someone cancelled the hold on a held outgoing message (`POST /api/v2/server/messages/{id}/cancel`, a bulk `cancel`, or **Cancel hold** in the dashboard). The message stays in the history and is not sent. `payload.details` reads "The hold on this message has been removed without action." | `HoldCancelled` |
 | `MessageBounced` | A DSN received at the return path reported `Action: failed` and was correlated to the original outgoing message. Delay and successful-delivery DSNs do not fire this event. | `Bounced` on the original; `Processed` on the DSN |
 | `MessageLoaded` | A recipient loaded the open-tracking pixel. Fires on every load. | none (a `loads` row) |
 | `MessageLinkClicked` | A recipient followed a tracked link. Fires on every click. | none (a `link_clicks` row) |
@@ -80,7 +81,7 @@ The envelope fields:
 | `payload.message.bounce` | boolean | Whether the message is a bounce. |
 | `payload.message.message_id` | string or null | The message's `Message-ID` header without angle brackets, as in the other events; `null` when it has none. Lets a sender that submitted over SMTP (where no message id is returned) match the event to its message. |
 | `payload.message.tag` | string or null | The message's tag, if it has one. |
-| `payload.details` | string | A short human-readable reason. For `MessageSent` it is the remote server's acceptance line; for the failure and delay events it is the SMTP response; for `MessageHeld` it explains the hold. |
+| `payload.details` | string | A short human-readable reason. For `MessageSent` it is the remote server's acceptance line; for the failure and delay events it is the SMTP response; for `MessageHeld` it explains the hold; for `MessageHoldCancelled` it says the hold was removed without action. |
 
 The first four events use the common `message` and `details` payload above.
 The other four use Postal's message hash instead (`id`, `token`,
@@ -278,7 +279,9 @@ later message-queue attempt can retry it. A repeated attempt after that
 transaction commits does not queue the event twice. When a DSN beats an
 in-flight outbound result to the message row, the later result cannot enqueue
 `MessageSent`, `MessageDelayed`, `MessageDeliveryFailed`, or `MessageHeld`.
-Each outbound delivery-state transition commits its delivery row, queue
+A cancelled hold writes the message status, its `HoldCancelled` delivery
+row and the subscribed `MessageHoldCancelled` requests in one transaction
+too. Each outbound delivery-state transition commits its delivery row, queue
 completion or retry, and subscribed webhook requests together. This ordering
 also prevents a retry or event from escaping after correlation has recorded
 the newer bounce. Subscriber rows stay locked while Camelmailer inserts their
