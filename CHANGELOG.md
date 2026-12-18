@@ -36,6 +36,55 @@ integration tests) is green.
   pages through the full filtered result. The recipient detail shows the
   counts for the chosen range and pages through every message to the
   address.
+### Fixed
+
+- **No SPF check or `Received-SPF` header on authenticated SMTP submissions
+  (Postal compatibility).** The SMTP server evaluated the envelope sender's
+  SPF policy against the client IP for every message, and stamped the
+  verdict as a `Received-SPF:` header, including mail submitted with an SMTP
+  credential or from an SMTP-IP credential's network. A submitting
+  application usually connects from an address the sender domain's SPF
+  record does not list (a private or container address), so outgoing mail
+  carried a misleading `softfail` or `fail` header that receivers then saw.
+  A transaction whose recipients are all outgoing (relayed under an SMTP or
+  SMTP-IP credential) is now neither checked nor stamped, as in Postal, which
+  never adds `Received-SPF` to submitted mail. Incoming mail is checked and
+  stamped as before, including a transaction that mixes an incoming (route
+  or return-path) recipient with outgoing ones. The verdict now also belongs
+  to one transaction: it used to stay on the connection, so a submission
+  after an incoming message on the same connection carried that message's
+  `Received-SPF`, and a second incoming message reused the first one's
+  verdict. The verdict was informational only, so nothing else changes.
+### Added
+
+- **Tags for SMTP submissions.** An authenticated SMTP message's `X-CamelMailer-Tag` header sets
+  its tag (trimmed, at most 255 characters), as `tag` does for an HTTP send, so delivery events and
+  the message list carry it. For Postal compatibility, Postal's `X-Postal-Tag` header is honoured
+  too, so senders moving from Postal keep their tags without changing their mail.
+- **`message_id` and `tag` in the delivery-event webhooks.** `MessageSent`,
+  `MessageDelayed`, `MessageDeliveryFailed` and `MessageHeld` now carry the
+  message's `Message-ID` header (without angle brackets, as the bounce and
+  tracking events already do) and its tag under `payload.message`. A sender
+  that submits over SMTP gets no message id back, so this is the only way to
+  match these events to the message it sent without a lookup per message.
+  Both fields are additive and `null` when absent.
+### Security
+
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659), and `serde`,
+  `serde_core`, `serde_derive` and `pin-project-lite` off yanked releases.
+  RUSTSEC-2026-0620 (`curve25519-dalek`, AVX-512 backend) is accepted in
+  `deny.toml`: in the 4.1 line that backend is compiled only on nightly, and
+  Camelmailer builds on the pinned stable toolchain.
+
+### Changed
+
+- Dependency updates: `rustls` 0.23.49, `hickory-resolver` 0.26.4, `rcgen`,
+  `roxmltree`, `rand`, `chrono`, `ipnet` and `zip`. rustls 0.23.49 deprecates
+  `ServerConfig::builder()` and `ClientConfig::builder()` and, since 0.23.48,
+  the *ring* provider. TLS configs are now built with
+  `builder_with_provider` and the same protocol versions as before. The
+  *ring* provider stays (aws-lc-rs would need CMake in every build); its
+  deprecation is allowed in one helper per crate.
 
 ## [0.16.0] - 2026-11-15
 
