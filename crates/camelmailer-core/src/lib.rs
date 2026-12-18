@@ -73,9 +73,10 @@ pub use server_store::{
     CampaignUpdate, DeliveryRecord, DeliveryStats, IdempotencyLookup, IdempotencyRequest,
     ImportClick, ImportDelivery, ImportEvent, ImportMessage, MessageFilter, MessageShare,
     MessageStats, MessageVolume, NewApiRequest, NewLayout, NewMessageShare, NewStream, NewTemplate,
-    OutboundRetry, PendingUnsubscribeToken, QueuedDomain, SendOperationItem, SendOperationResult,
-    SendPlanItem, SendPlanMessage, ServerContext, ServerStore, StatsFilter, StoreSendOutcome,
-    StoredSendResult, TagCount, VolumeCounters, VolumeWindows, DELIVERY_STATUSES,
+    OutboundRetry, PendingUnsubscribeToken, QueuedDomain, RecipientFilter, RecipientPage,
+    RecipientSort, RecipientSummary, SendOperationItem, SendOperationResult, SendPlanItem,
+    SendPlanMessage, ServerContext, ServerStore, StatsFilter, StoreSendOutcome, StoredSendResult,
+    TagCount, VolumeCounters, VolumeWindows, DELIVERY_STATUSES, RECIPIENTS_MAX_WINDOW_DAYS,
     RETRYABLE_OUTBOUND_STATUSES,
 };
 pub use spf::{

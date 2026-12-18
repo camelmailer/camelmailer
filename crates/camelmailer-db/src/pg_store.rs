@@ -2382,6 +2382,17 @@ impl camelmailer_core::ServerStore for PgStore {
             .filter(|m| m.bounce || m.status == "Bounced"))
     }
 
+    async fn recipients(
+        &self,
+        server_id: Id,
+        filter: &camelmailer_core::RecipientFilter,
+    ) -> Result<camelmailer_core::RecipientPage, StoreError> {
+        PgMessageSink::new(self.clone())
+            .recipients(server_id, filter)
+            .await
+            .map_err(|e| StoreError::Other(e.to_string()))
+    }
+
     async fn list_streams(
         &self,
         server_id: Id,
@@ -5433,6 +5444,11 @@ impl PgMessageSink {
         if let Some(campaign_id) = filter.campaign_id {
             qb.push(" AND campaign_id = ").push_bind(campaign_id as i64);
         }
+        if let Some(rcpt_to) = &filter.rcpt_to {
+            qb.push(" AND lower(rcpt_to) = lower(")
+                .push_bind(rcpt_to.clone())
+                .push(")");
+        }
         if let Some(query) = &filter.query {
             let like = format!("%{query}%");
             qb.push(" AND (subject ILIKE ")
@@ -5741,6 +5757,138 @@ impl PgMessageSink {
             bounces_soft: counts.get("bounces_soft"),
             bounces_undetermined: counts.get("bounces_undetermined"),
         })
+    }
+
+    /// The distinct outgoing recipients over a window, one page plus the
+    /// totals of the whole filtered set, in a single statement inside the
+    /// tenant transaction (RLS scopes every table it reads).
+    ///
+    /// `m` is the window's outgoing messages (an index range scan on
+    /// `(server_id, created_at)`), `r` groups them by lower-cased address,
+    /// `f` applies the latest-status filter and numbers the rows in sort
+    /// order, and `page` keeps one page. Opens and clicks are counted only
+    /// for the addresses on that page, as two set-based aggregates. The
+    /// totals row is left-joined to the page so an empty page still reports
+    /// them. The ORDER BY comes from [`RecipientSort`], never from a caller.
+    ///
+    /// No index on `lower(rcpt_to)` backs the address filters: `lower()` is
+    /// not leakproof, so under the RLS policy the planner must run it after
+    /// the security qual and never uses such an index (checked with EXPLAIN).
+    /// The required window on `created_at` is what bounds the work.
+    ///
+    /// [`RecipientSort`]: camelmailer_core::RecipientSort
+    pub async fn recipients(
+        &self,
+        server_id: Id,
+        filter: &camelmailer_core::RecipientFilter,
+    ) -> Result<camelmailer_core::RecipientPage, sqlx::Error> {
+        let order = match filter.sort {
+            camelmailer_core::RecipientSort::LastActivity => "last_message_at DESC",
+            camelmailer_core::RecipientSort::Messages => "messages DESC",
+        };
+        let sql = format!(
+            "WITH m AS (
+                 SELECT id, lower(rcpt_to) AS addr, rcpt_to, status, created_at
+                 FROM messages
+                 WHERE scope = 'outgoing'
+                   AND created_at >= $1 AND created_at <= $2
+                   AND ($3::text IS NULL OR strpos(lower(rcpt_to), $3) > 0)
+                   AND ($4::text IS NULL OR lower(rcpt_to) = $4)
+             ),
+             r AS (
+                 SELECT addr,
+                     count(*) AS messages,
+                     count(*) FILTER (WHERE status = 'Sent') AS sent,
+                     count(*) FILTER (WHERE status = 'Pending') AS pending,
+                     count(*) FILTER (WHERE status = 'Held') AS held,
+                     count(*) FILTER (WHERE status = 'SoftFail') AS soft_fail,
+                     count(*) FILTER (WHERE status = 'HardFail') AS hard_fail,
+                     count(*) FILTER (WHERE status = 'Bounced') AS bounced,
+                     min(created_at) AS first_message_at,
+                     max(created_at) AS last_message_at,
+                     (array_agg(status ORDER BY created_at DESC, id DESC))[1] AS latest_status,
+                     (array_agg(id ORDER BY created_at DESC, id DESC))[1] AS latest_message_id,
+                     (array_agg(rcpt_to ORDER BY created_at DESC, id DESC))[1] AS address
+                 FROM m
+                 GROUP BY addr
+             ),
+             f AS (
+                 SELECT r.*, row_number() OVER (ORDER BY {order}, addr) AS rn
+                 FROM r
+                 WHERE ($5::text IS NULL OR latest_status = $5)
+             ),
+             totals AS (
+                 SELECT count(*) AS total, COALESCE(sum(messages), 0)::bigint AS total_messages
+                 FROM f
+             ),
+             page AS (
+                 SELECT * FROM f WHERE rn > $6 AND rn <= $6 + $7
+             ),
+             opens AS (
+                 SELECT m.addr, count(*) AS n
+                 FROM loads l JOIN m ON m.id = l.message_id
+                 WHERE m.addr IN (SELECT addr FROM page)
+                 GROUP BY m.addr
+             ),
+             clicks AS (
+                 SELECT m.addr, count(*) AS n
+                 FROM link_clicks lc
+                 JOIN links li ON li.id = lc.link_id
+                 JOIN m ON m.id = li.message_id
+                 WHERE m.addr IN (SELECT addr FROM page)
+                 GROUP BY m.addr
+             )
+             SELECT t.total, t.total_messages, p.address, p.messages, p.sent, p.pending,
+                    p.held, p.soft_fail, p.hard_fail, p.bounced, p.first_message_at,
+                    p.last_message_at, p.latest_status, p.latest_message_id,
+                    COALESCE(o.n, 0) AS opens, COALESCE(c.n, 0) AS clicks
+             FROM totals t
+             LEFT JOIN page p ON TRUE
+             LEFT JOIN opens o ON o.addr = p.addr
+             LEFT JOIN clicks c ON c.addr = p.addr
+             ORDER BY p.rn"
+        );
+        let query = filter.query.as_deref().map(str::to_lowercase);
+        let address = filter.address.as_deref().map(str::to_lowercase);
+        let mut tx = self.store.pool.begin().await?;
+        set_tenant_context(&mut tx, server_id).await?;
+        let rows = sqlx::query(&sql)
+            .bind(filter.from)
+            .bind(filter.to)
+            .bind(query)
+            .bind(address)
+            .bind(filter.status.as_deref())
+            .bind(filter.offset as i64)
+            .bind(filter.limit as i64)
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        let mut page = camelmailer_core::RecipientPage::default();
+        for row in &rows {
+            page.total = row.get("total");
+            page.total_messages = row.get("total_messages");
+            let Some(address) = row.get::<Option<String>, _>("address") else {
+                continue;
+            };
+            page.recipients.push(camelmailer_core::RecipientSummary {
+                address,
+                messages: row.get("messages"),
+                sent: row.get("sent"),
+                pending: row.get("pending"),
+                held: row.get("held"),
+                soft_fail: row.get("soft_fail"),
+                hard_fail: row.get("hard_fail"),
+                bounced: row.get("bounced"),
+                opens: row.get("opens"),
+                clicks: row.get("clicks"),
+                first_message_at: row.get("first_message_at"),
+                last_message_at: row.get("last_message_at"),
+                latest_status: row.get("latest_status"),
+                latest_message_id: row.get("latest_message_id"),
+            });
+        }
+        Ok(page)
     }
 
     /// Traffic counters over three nested windows plus the first and last
