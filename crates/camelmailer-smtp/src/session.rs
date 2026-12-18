@@ -990,6 +990,14 @@ impl Session {
             expires_at: Utc::now() + chrono::Duration::hours(24),
         });
 
+        // The message's tag, as an HTTP send's `tag`: `X-CamelMailer-Tag`, or Postal's
+        // `X-Postal-Tag` so senders that set it keep their tags. Only for authenticated sends.
+        let tag = if self.credential.is_some() {
+            submission_tag(&headers)
+        } else {
+            None
+        };
+
         let mut queued = Vec::with_capacity(recipients.len());
         for recipient in recipients {
             match recipient.kind {
@@ -1005,7 +1013,7 @@ impl Session {
                         domain_id: authenticated_domain_id,
                         credential_id: self.credential.as_ref().map(|c| c.id),
                         route_id: None,
-                        tag: None,
+                        tag: tag.clone(),
                         metadata: None,
                         stream_id: None,
                     });
@@ -1209,6 +1217,20 @@ fn split_header(line: &str) -> Option<(String, String)> {
     let key = line[..position].to_string();
     let value = line[position + 1..].trim_start().to_string();
     Some((key, value))
+}
+
+/// Longest tag kept from a header; longer values are cut at a character boundary.
+const TAG_MAX_CHARS: usize = 255;
+
+/// The tag an SMTP submission names in `X-CamelMailer-Tag` (preferred) or `X-Postal-Tag`:
+/// trimmed, `None` when absent or blank.
+fn submission_tag(headers: &HashMap<String, Vec<String>>) -> Option<String> {
+    ["x-camelmailer-tag", "x-postal-tag"]
+        .iter()
+        .filter_map(|name| headers.get(*name).and_then(|values| values.first()))
+        .map(|value| value.trim())
+        .find(|value| !value.is_empty())
+        .map(|value| value.chars().take(TAG_MAX_CHARS).collect())
 }
 
 /// Remove one message header, including any folded continuation lines, while

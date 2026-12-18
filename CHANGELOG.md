@@ -17,6 +17,10 @@ integration tests) is green.
 
 ### Added
 
+- **Tags for SMTP submissions.** An authenticated SMTP message's `X-CamelMailer-Tag` header sets
+  its tag (trimmed, at most 255 characters), as `tag` does for an HTTP send, so delivery events and
+  the message list carry it. For Postal compatibility, Postal's `X-Postal-Tag` header is honoured
+  too, so senders moving from Postal keep their tags without changing their mail.
 - **`message_id` and `tag` in the delivery-event webhooks.** `MessageSent`,
   `MessageDelayed`, `MessageDeliveryFailed` and `MessageHeld` now carry the
   message's `Message-ID` header (without angle brackets, as the bounce and

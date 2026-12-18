@@ -329,6 +329,12 @@ with different content or recipients receives `554`. Camelmailer removes this
 operational header before storing and delivering the message. It is not
 accepted on unauthenticated inbound mail.
 
+**Tags.** An authenticated SMTP message can carry its tag in an
+`X-CamelMailer-Tag` header, or in Postal's `X-Postal-Tag`, which is read too
+so Postal senders keep their tags. The value is trimmed and kept up to 255
+characters; it fills the same `tag` an HTTP send's payload sets, shown in the
+message list and in webhook payloads. The header stays in the message.
+
 **Managing credentials in the dashboard.** A server's **Credentials** tab
 lists every credential with its name, type and status. Opening one shows a
 details lightbox rather than a separate page: its status (Active or On
