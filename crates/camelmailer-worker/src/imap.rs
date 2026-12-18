@@ -92,9 +92,13 @@ impl ImapClient {
         let stream: Box<dyn Io> = if tls {
             let mut roots = rustls::RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let config = rustls::ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+            let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+                crate::smtp_client::ring_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .expect("ring supports the default protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
             let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));
             let name = rustls::pki_types::ServerName::try_from(host.to_string())
                 .map_err(|_| ImapError::Protocol(format!("invalid host name {host}")))?;
