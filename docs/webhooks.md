@@ -56,7 +56,9 @@ event-specific data sits under `payload`.
       "rcpt_to": "recipient@example.com",
       "mail_from": "sender@yourdomain.com",
       "scope": "outgoing",
-      "bounce": false
+      "bounce": false,
+      "message_id": "order-123.abc@yourdomain.com",
+      "tag": "order-confirmation"
     },
     "details": "message accepted by the remote server"
   }
@@ -76,6 +78,8 @@ The envelope fields:
 | `payload.message.mail_from` | string | The submitted envelope sender. SMTP delivery uses the configured shared return path when available. |
 | `payload.message.scope` | string | `outgoing` for the message-delivery events above. |
 | `payload.message.bounce` | boolean | Whether the message is a bounce. |
+| `payload.message.message_id` | string or null | The message's `Message-ID` header without angle brackets, as in the other events; `null` when it has none. Lets a sender that submitted over SMTP (where no message id is returned) match the event to its message. |
+| `payload.message.tag` | string or null | The message's tag, if it has one. |
 | `payload.details` | string | A short human-readable reason. For `MessageSent` it is the remote server's acceptance line; for the failure and delay events it is the SMTP response; for `MessageHeld` it explains the hold. |
 
 The first four events use the common `message` and `details` payload above.

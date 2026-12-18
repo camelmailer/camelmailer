@@ -7,7 +7,7 @@
 
 import { useState } from "react"
 import { useQuery, useQueryClient } from "@tanstack/react-query"
-import { PlusIcon, RefreshCwIcon } from "lucide-react"
+import { InfoIcon, PlusIcon, RefreshCwIcon } from "lucide-react"
 import { EmptyState, PageHeader } from "@/components/shared"
 import { Page } from "@/components/page"
 import { StatusPill } from "@/components/status-pill"
@@ -89,11 +89,27 @@ export default function DnsChecks() {
             {data.truncated_domains} more tenant domains are not checked here; the first 100 are.
           </p>
         )}
+        {data && (data.missing_configuration ?? []).length > 0 && (
+          <Alert>
+            <InfoIcon />
+            <AlertTitle>Settings missing for a complete check</AlertTitle>
+            <AlertDescription>
+              <ul className="mt-1 flex flex-col gap-1">
+                {(data.missing_configuration ?? []).map((missing) => (
+                  <li key={missing.setting}>
+                    <span className="font-mono text-xs font-medium text-foreground">{missing.setting}</span>
+                    {": "}
+                    {missing.detail}
+                  </li>
+                ))}
+              </ul>
+            </AlertDescription>
+          </Alert>
+        )}
         {checks.isLoading && <EmptyState>Checking DNS…</EmptyState>}
         {data && groups.length === 0 && (
           <EmptyState>
-            Nothing to check yet. Set cluster.inbound_hostname and add IP pool addresses, or let a worker
-            register its public addresses.
+            Nothing to check yet. The settings listed above tell what the checks need.
           </EmptyState>
         )}
         <div className="grid gap-4 lg:grid-cols-2">

@@ -183,37 +183,7 @@ impl PgStore {
                 tx.commit().await?;
                 return Ok(total);
             }
-            sqlx::query("UPDATE messages SET bounce_for_id = NULL WHERE bounce_for_id = ANY($1)")
-                .bind(&expired)
-                .execute(&mut *tx)
-                .await?;
-            sqlx::query(
-                "DELETE FROM link_clicks
-                 WHERE link_id IN (SELECT id FROM links WHERE message_id = ANY($1))",
-            )
-            .bind(&expired)
-            .execute(&mut *tx)
-            .await?;
-            for table in ["links", "loads", "deliveries"] {
-                sqlx::query(&format!("DELETE FROM {table} WHERE message_id = ANY($1)"))
-                    .bind(&expired)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            for table in ["tracking_tokens", "queued_messages", "message_shares"] {
-                sqlx::query(&format!(
-                    "DELETE FROM {table} WHERE server_id = $1 AND message_id = ANY($2)"
-                ))
-                .bind(server_id as i64)
-                .bind(&expired)
-                .execute(&mut *tx)
-                .await?;
-            }
-            let removed = sqlx::query("DELETE FROM messages WHERE id = ANY($1)")
-                .bind(&expired)
-                .execute(&mut *tx)
-                .await?
-                .rows_affected();
+            let removed = delete_message_rows(&mut tx, server_id, &expired).await?;
             tx.commit().await?;
             total += removed;
             if (expired.len() as i64) < batch {
@@ -371,4 +341,48 @@ impl PgStore {
         }
         Ok(total)
     }
+}
+
+/// Delete messages by id with everything hanging off them (deliveries,
+/// opens, links and clicks, tracking tokens, queue entries, share links),
+/// inside a transaction that already entered the server's tenant context.
+/// Bounces that pointed at a removed message keep their row and lose the
+/// link. Shared by retention and the deletion of held mail, so both remove
+/// the same things. Returns how many messages were removed.
+pub(crate) async fn delete_message_rows(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    server_id: Id,
+    ids: &[i64],
+) -> Result<u64, sqlx::Error> {
+    sqlx::query("UPDATE messages SET bounce_for_id = NULL WHERE bounce_for_id = ANY($1)")
+        .bind(ids)
+        .execute(&mut **tx)
+        .await?;
+    sqlx::query(
+        "DELETE FROM link_clicks
+         WHERE link_id IN (SELECT id FROM links WHERE message_id = ANY($1))",
+    )
+    .bind(ids)
+    .execute(&mut **tx)
+    .await?;
+    for table in ["links", "loads", "deliveries"] {
+        sqlx::query(&format!("DELETE FROM {table} WHERE message_id = ANY($1)"))
+            .bind(ids)
+            .execute(&mut **tx)
+            .await?;
+    }
+    for table in ["tracking_tokens", "queued_messages", "message_shares"] {
+        sqlx::query(&format!(
+            "DELETE FROM {table} WHERE server_id = $1 AND message_id = ANY($2)"
+        ))
+        .bind(server_id as i64)
+        .bind(ids)
+        .execute(&mut **tx)
+        .await?;
+    }
+    Ok(sqlx::query("DELETE FROM messages WHERE id = ANY($1)")
+        .bind(ids)
+        .execute(&mut **tx)
+        .await?
+        .rows_affected())
 }

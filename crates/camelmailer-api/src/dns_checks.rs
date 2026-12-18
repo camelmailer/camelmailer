@@ -8,9 +8,12 @@
 //!
 //! What is checked:
 //!
-//! - the inbound host name (`cluster.inbound_hostname`) has A/AAAA records
-//!   for the load balancer (`cluster.load_balancer_address`), or for the
-//!   public addresses of the live SMTP nodes when there is no balancer;
+//! - the inbound host name (`cluster.inbound_hostname`, else
+//!   `camelmailer.smtp_hostname` as a fallback the result names) has A/AAAA
+//!   records for the load balancer (`cluster.load_balancer_address`), or for
+//!   the public addresses of the live SMTP nodes when there is no balancer;
+//! - the installation's own host names (`camelmailer.web_hostname`,
+//!   `camelmailer.smtp_hostname`) resolve;
 //! - every sending address (both values of every IP pool address, and the
 //!   public addresses of the live workers for servers without a pool) has a
 //!   PTR record, the PTR name resolves back to the address (forward-confirmed
@@ -29,6 +32,10 @@
 //!     installation (the inbound host name or `dns.mx_records`, or a host
 //!     that resolves to the inbound addresses);
 //! - the tracking host name resolves.
+//!
+//! Settings left at their example defaults (`*.example.com`) or unset are
+//! not checked; the result lists them under `missing_configuration`, so a
+//! group that is absent says why.
 //!
 //! Lookups are bounded: each one has a timeout, at most [`CONCURRENCY`]
 //! subjects are checked at once, and the full result is kept for
@@ -153,11 +160,36 @@ pub struct SpfDomain {
     pub role: &'static str,
 }
 
+/// One of the installation's own host names and the setting it comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InstallationHost {
+    pub name: String,
+    /// `camelmailer.web_hostname` or `camelmailer.smtp_hostname`.
+    pub setting: &'static str,
+    /// What depends on it, for the detail and the instruction.
+    pub what: &'static str,
+}
+
+/// A setting a complete check needs and does not have, and what is left
+/// out (or checked differently) because of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MissingSetting {
+    pub setting: &'static str,
+    pub detail: String,
+}
+
 /// Everything the checks compare DNS against, read from the configuration
 /// and the store.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DnsPlan {
     pub inbound_hostname: Option<String>,
+    /// The inbound host name is `camelmailer.smtp_hostname` because
+    /// `cluster.inbound_hostname` is not set.
+    pub inbound_fallback: bool,
+    /// The web and SMTP host names of the installation.
+    pub installation_hosts: Vec<InstallationHost>,
+    /// Settings that are missing for a complete check.
+    pub missing: Vec<MissingSetting>,
     /// Where the inbound host name should point.
     pub inbound_targets: Vec<IpAddr>,
     pub sending: Vec<SendingAddress>,
@@ -785,8 +817,13 @@ pub async fn dmarc_check(resolver: &dyn DnsCheckResolver, domain: &SendingDomain
     }
 }
 
-/// Does `name` resolve at all?
-async fn resolves_check(resolver: &dyn DnsCheckResolver, name: &str, what: &str) -> DnsCheck {
+/// Does `name` resolve at all? `fix` is the instruction when it does not.
+async fn resolves_check(
+    resolver: &dyn DnsCheckResolver,
+    name: &str,
+    what: &str,
+    fix: String,
+) -> DnsCheck {
     let (status, found, detail) = match resolver.ip_addresses(name).await {
         Err(error) => (CheckStatus::Warn, Vec::new(), lookup_detail(&error)),
         Ok(found) if found.is_empty() => (
@@ -808,9 +845,7 @@ async fn resolves_check(resolver: &dyn DnsCheckResolver, name: &str, what: &str)
         found,
         expected: Vec::new(),
         instructions: if status == CheckStatus::Fail {
-            vec![format!(
-                "set CNAME {name} → the host name of the web server (or A/AAAA records), TTL {TTL}"
-            )]
+            vec![fix]
         } else {
             Vec::new()
         },
@@ -825,13 +860,36 @@ pub async fn run_checks(resolver: &dyn DnsCheckResolver, plan: &DnsPlan) -> Vec<
     let mut jobs: Vec<Job<'_>> = Vec::new();
     if let Some(name) = &plan.inbound_hostname {
         jobs.push(Box::pin(async move {
+            let mut check = forward_check(
+                resolver,
+                "hostname",
+                name,
+                &plan.inbound_targets,
+                "load balancer or SMTP node address",
+            )
+            .await;
+            if plan.inbound_fallback {
+                check.detail = format!(
+                    "{}. Checked as the inbound host name because cluster.inbound_hostname is \
+                     not set (fallback: camelmailer.smtp_hostname); set cluster.inbound_hostname \
+                     to the host name your MX records point at",
+                    check.detail
+                );
+            }
+            vec![check]
+        }));
+    }
+    for host in &plan.installation_hosts {
+        jobs.push(Box::pin(async move {
             vec![
-                forward_check(
+                resolves_check(
                     resolver,
-                    "hostname",
-                    name,
-                    &plan.inbound_targets,
-                    "load balancer or SMTP node address",
+                    &host.name,
+                    host.what,
+                    format!(
+                        "set A/AAAA {} → the public address of {} ({}), TTL {TTL}",
+                        host.name, host.what, host.setting
+                    ),
                 )
                 .await,
             ]
@@ -889,7 +947,17 @@ pub async fn run_checks(resolver: &dyn DnsCheckResolver, plan: &DnsPlan) -> Vec<
     }
     if let Some(name) = &plan.track_hostname {
         jobs.push(Box::pin(async move {
-            vec![resolves_check(resolver, name, "click and open tracking").await]
+            vec![
+                resolves_check(
+                    resolver,
+                    name,
+                    "click and open tracking",
+                    format!(
+                        "set CNAME {name} → the host name of the web server (or A/AAAA records), TTL {TTL}"
+                    ),
+                )
+                .await,
+            ]
         }));
     }
     stream::iter(jobs)
@@ -952,7 +1020,22 @@ pub fn checks_json(checks: &[DnsCheck], plan: &DnsPlan) -> Value {
         "groups": groups,
         "instructions": instructions,
         "truncated_domains": plan.truncated_domains,
+        "missing_configuration": plan.missing,
     })
+}
+
+/// A host name setting worth checking: set, fully qualified, and not an
+/// example default (`*.example.com`, as the shipped configuration has).
+pub fn configured_host(value: &str) -> Option<String> {
+    let name = value.trim().trim_end_matches('.').to_ascii_lowercase();
+    if name.is_empty()
+        || !name.contains('.')
+        || name == "example.com"
+        || name.ends_with(".example.com")
+    {
+        return None;
+    }
+    Some(name)
 }
 
 /// The EHLO name a pool address greets with.
@@ -990,20 +1073,61 @@ pub async fn build_plan(state: &ApiState) -> Result<DnsPlan, camelmailer_core::S
                     && crate::cluster_api::node_status(n, now, config.cluster.node_stale_seconds)
                         == "live"
             })
-            .flat_map(|n| {
-                n.details["public_addresses"]
-                    .as_array()
-                    .cloned()
-                    .unwrap_or_default()
-            })
-            .filter_map(|v| v.as_str().and_then(|s| s.parse::<IpAddr>().ok()))
+            .flat_map(|n| crate::cluster_api::node_addresses(n).0)
+            .filter_map(|s| s.parse::<IpAddr>().ok())
+            .filter(|ip| camelmailer_core::net::is_public(*ip))
             .collect::<BTreeSet<IpAddr>>()
     };
 
-    let mut plan = DnsPlan {
-        inbound_hostname: config.cluster.inbound_host(),
-        ..DnsPlan::default()
-    };
+    let mut plan = DnsPlan::default();
+    let web = configured_host(&config.camelmailer.web_hostname);
+    let smtp = configured_host(&config.camelmailer.smtp_hostname);
+    match (config.cluster.inbound_host(), &smtp) {
+        (Some(inbound), _) => plan.inbound_hostname = Some(inbound),
+        (None, Some(smtp)) => {
+            plan.inbound_hostname = Some(smtp.clone());
+            plan.inbound_fallback = true;
+            plan.missing.push(MissingSetting {
+                setting: "cluster.inbound_hostname",
+                detail: format!(
+                    "Not set. The inbound host check uses camelmailer.smtp_hostname ({smtp}) \
+                     instead. Set it to the host name your MX records point at."
+                ),
+            });
+        }
+        (None, None) => plan.missing.push(MissingSetting {
+            setting: "cluster.inbound_hostname",
+            detail: "Not set, and camelmailer.smtp_hostname is an example default, so the \
+                     inbound host name is not checked."
+                .into(),
+        }),
+    }
+    match &web {
+        Some(name) => plan.installation_hosts.push(InstallationHost {
+            name: name.clone(),
+            setting: "camelmailer.web_hostname",
+            what: "the dashboard and the API",
+        }),
+        None => plan.missing.push(MissingSetting {
+            setting: "camelmailer.web_hostname",
+            detail: "Still the example default, so the web host name is not checked.".into(),
+        }),
+    }
+    match &smtp {
+        // Already covered by the inbound check, or the same name as the web host.
+        Some(name)
+            if plan.inbound_hostname.as_ref() == Some(name)
+                || plan.installation_hosts.iter().any(|h| &h.name == name) => {}
+        Some(name) => plan.installation_hosts.push(InstallationHost {
+            name: name.clone(),
+            setting: "camelmailer.smtp_hostname",
+            what: "the SMTP server",
+        }),
+        None => plan.missing.push(MissingSetting {
+            setting: "camelmailer.smtp_hostname",
+            detail: "Still the example default, so the SMTP host name is not checked.".into(),
+        }),
+    }
     plan.inbound_targets = match config.cluster.load_balancer().and_then(|a| a.parse().ok()) {
         Some(lb) => vec![lb],
         None => live("smtp").into_iter().collect(),
@@ -1121,9 +1245,32 @@ pub async fn build_plan(state: &ApiState) -> Result<DnsPlan, camelmailer_core::S
     // Every domain with an inbound route, verified or not, must receive here.
     plan.inbound_domains = inbound.into_iter().collect();
     let track = config.dns.track_domain.trim().to_ascii_lowercase();
-    if !track.is_empty() && !track.ends_with(".example.com") && track != "track.postal.example.com"
-    {
-        plan.track_hostname = Some(track);
+    match configured_host(&track) {
+        Some(track) => plan.track_hostname = Some(track),
+        None => plan.missing.push(MissingSetting {
+            setting: "dns.track_domain",
+            detail: "Not set or still the example default, so the installation-wide tracking \
+                     host name is not checked."
+                .into(),
+        }),
+    }
+    if plan.inbound_hostname.is_some() && plan.inbound_targets.is_empty() {
+        plan.missing.push(MissingSetting {
+            setting: "cluster.load_balancer_address",
+            detail: "Not set, and no live SMTP process reports a public address, so the inbound \
+                     host name has nothing to be compared with. Set cluster.load_balancer_address, \
+                     or cluster.public_addresses (env CAMELMAILER_PUBLIC_ADDRESSES) on the SMTP hosts."
+                .into(),
+        });
+    }
+    if plan.sending.is_empty() {
+        plan.missing.push(MissingSetting {
+            setting: "cluster.public_addresses",
+            detail: "No IP pool has an address and no live worker reports a public address, so \
+                     PTR, reverse DNS and SPF of the sending addresses are not checked. Set \
+                     cluster.public_addresses (env CAMELMAILER_PUBLIC_ADDRESSES) on the worker hosts."
+                .into(),
+        });
     }
     Ok(plan)
 }
@@ -1539,6 +1686,7 @@ pub(crate) mod tests {
             inbound_domains: vec!["tenant.example".into()],
             track_hostname: Some("track.example.org".into()),
             truncated_domains: 0,
+            ..DnsPlan::default()
         };
         let checks = run_checks(&dns, &plan).await;
         let doc = checks_json(&checks, &plan);
@@ -1721,5 +1869,81 @@ pub(crate) mod tests {
         config.smtp_client.helo_from_ip_address = true;
         assert_eq!(pool_ehlo(&config, "out1.example.com"), "out1.example.com");
         assert_eq!(pool_ehlo(&config, "not valid"), "mx.example.com");
+    }
+
+    #[test]
+    fn example_defaults_are_not_checked() {
+        assert_eq!(configured_host("postal.example.com"), None);
+        assert_eq!(configured_host("track.postal.example.com"), None);
+        assert_eq!(configured_host(""), None);
+        assert_eq!(configured_host("localhost"), None);
+        assert_eq!(
+            configured_host(" Mail.Camel.Example. ").as_deref(),
+            Some("mail.camel.example")
+        );
+    }
+
+    #[tokio::test]
+    async fn the_installation_host_names_must_resolve() {
+        let mut dns = FakeDns::default();
+        dns.ips
+            .insert("app.camel.example".into(), vec![ip("198.51.100.7")]);
+        let plan = DnsPlan {
+            installation_hosts: vec![
+                InstallationHost {
+                    name: "app.camel.example".into(),
+                    setting: "camelmailer.web_hostname",
+                    what: "the dashboard and the API",
+                },
+                InstallationHost {
+                    name: "smtp.camel.example".into(),
+                    setting: "camelmailer.smtp_hostname",
+                    what: "the SMTP server",
+                },
+            ],
+            ..DnsPlan::default()
+        };
+        let checks = run_checks(&dns, &plan).await;
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].subject, "app.camel.example");
+        assert_eq!(checks[0].kind, "resolves");
+        assert_eq!(checks[0].status, CheckStatus::Ok);
+        assert_eq!(checks[1].status, CheckStatus::Fail);
+        assert_eq!(
+            checks[1].instructions,
+            vec![
+                "set A/AAAA smtp.camel.example → the public address of the SMTP server \
+                 (camelmailer.smtp_hostname), TTL 300"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_inbound_fallback_says_which_setting_to_set() {
+        let mut dns = FakeDns::default();
+        dns.ips
+            .insert("smtp.camel.example".into(), vec![ip("198.51.100.5")]);
+        let plan = DnsPlan {
+            inbound_hostname: Some("smtp.camel.example".into()),
+            inbound_fallback: true,
+            inbound_targets: vec![ip("198.51.100.5")],
+            missing: vec![MissingSetting {
+                setting: "cluster.inbound_hostname",
+                detail: "Not set.".into(),
+            }],
+            ..DnsPlan::default()
+        };
+        let checks = run_checks(&dns, &plan).await;
+        assert_eq!(checks.len(), 1);
+        assert_eq!(checks[0].status, CheckStatus::Ok);
+        assert!(checks[0]
+            .detail
+            .contains("fallback: camelmailer.smtp_hostname"));
+        assert!(checks[0].detail.contains("set cluster.inbound_hostname"));
+        let doc = checks_json(&checks, &plan);
+        assert_eq!(
+            doc["missing_configuration"],
+            json!([{ "setting": "cluster.inbound_hostname", "detail": "Not set." }])
+        );
     }
 }

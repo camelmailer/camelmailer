@@ -35,6 +35,8 @@ import {
   SendIcon,
   Share2Icon,
   SparklesIcon,
+  SendHorizontalIcon,
+  Trash2Icon,
   TriangleAlertIcon,
   UploadIcon,
 } from "lucide-react"
@@ -115,10 +117,15 @@ import {
 import { StatusPill } from "@/components/status-pill"
 import { SAMPLE_BODY } from "./layout-blocks"
 import { useOrgParams } from "@/lib/params"
-
-/// Outgoing statuses the server sends again on request (mirrors the API's
-/// RETRYABLE_OUTBOUND_STATUSES).
-const RETRYABLE_STATUSES = ["Pending", "SoftFail", "HardFail"]
+import {
+  actionApplies,
+  applicableIds,
+  BULK_MESSAGE_LIMIT,
+  bulkSummary,
+  filterActionsFor,
+  runFilterAction,
+  type BulkMessageAction,
+} from "@/lib/message-bulk"
 
 function errorToast(err: unknown, fallback: string) {
   toast.error(err instanceof ApiError ? err.message : fallback)
@@ -1287,7 +1294,30 @@ export function MessageDetailPage({
   const [confirmRetry, setConfirmRetry] = useState(false)
   const queryClient = useQueryClient()
   const m = message.data?.message
-  const canRetry = !!m && m.scope === "outgoing" && RETRYABLE_STATUSES.includes(m.status ?? "")
+  const canRetry = !!m && actionApplies("retry", m)
+  const isHeld = !!m && actionApplies("release", m)
+  const [confirmRelease, setConfirmRelease] = useState(false)
+  const [confirmDelete, setConfirmDelete] = useState(false)
+  const router = useRouter()
+  const release = useMutation({
+    mutationFn: () => api.release(id),
+    onSuccess: () => {
+      toast.success("Released. Delivery starts shortly.")
+      queryClient.invalidateQueries({ queryKey: ["sapi-message", id] })
+      queryClient.invalidateQueries({ queryKey: ["sapi-deliveries", id] })
+      queryClient.invalidateQueries({ queryKey: ["sapi-messages"] })
+    },
+    onError: (err) => errorToast(err, "Release failed"),
+  })
+  const remove = useMutation({
+    mutationFn: () => api.deleteHeld(id),
+    onSuccess: () => {
+      toast.success("Held message deleted")
+      queryClient.invalidateQueries({ queryKey: ["sapi-messages"] })
+      router.push(`/orgs/${org}/servers/${server}/messaging`)
+    },
+    onError: (err) => errorToast(err, "Delete failed"),
+  })
   const retry = useMutation({
     mutationFn: () => api.retry(id),
     onSuccess: () => {
@@ -1324,6 +1354,27 @@ export function MessageDetailPage({
                   <RefreshCwIcon className="size-4" /> {retry.isPending ? "Retrying…" : "Retry now"}
                 </Button>
               )}
+              {isHeld && (
+                <>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setConfirmRelease(true)}
+                    disabled={release.isPending}
+                  >
+                    <SendHorizontalIcon className="size-4" />{" "}
+                    {release.isPending ? "Releasing…" : "Release"}
+                  </Button>
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setConfirmDelete(true)}
+                    disabled={remove.isPending}
+                  >
+                    <Trash2Icon className="size-4" /> Delete
+                  </Button>
+                </>
+              )}
               <Button variant="outline" size="sm" onClick={() => setSharing(true)}>
                 <Share2Icon className="size-4" /> Share email
               </Button>
@@ -1342,6 +1393,28 @@ export function MessageDetailPage({
         description="Delivery of this message failed and was given up. It goes back into the queue and is attempted again right away, with a fresh count of attempts."
         confirmLabel="Send again"
         onConfirm={() => retry.mutateAsync().then(
+          () => undefined,
+          () => undefined, // already shown by onError
+        )}
+      />
+      <ConfirmDialog
+        open={confirmRelease}
+        onOpenChange={setConfirmRelease}
+        title="Release this message?"
+        description="It was held and not sent. Released, it goes into the queue and is sent without the check that held it, even if the recipient is on the suppression list."
+        confirmLabel="Release"
+        onConfirm={() => release.mutateAsync().then(
+          () => undefined,
+          () => undefined, // already shown by onError
+        )}
+      />
+      <ConfirmDialog
+        open={confirmDelete}
+        onOpenChange={setConfirmDelete}
+        title="Delete this held message?"
+        description="The message, its content and its delivery history are removed for good. It will not be sent."
+        confirmLabel="Delete"
+        onConfirm={() => remove.mutateAsync().then(
           () => undefined,
           () => undefined, // already shown by onError
         )}
@@ -1426,6 +1499,48 @@ export function Messages({ api }: { api: Api }) {
   }, [messages.data, cutoff])
   const hasFilters = query || status !== "all" || tag !== "all" || stream !== "all" || range !== "all"
   const [exportOpen, setExportOpen] = useState(false)
+
+  // Bulk actions: on the selected rows, or on everything matching the
+  // status filter. Release and delete ask first; retry goes at once.
+  const queryClient = useQueryClient()
+  const [confirming, setConfirming] = useState<BulkIntent | null>(null)
+  const [running, setRunning] = useState(false)
+  const filterActions = filterActionsFor(status, scope)
+
+  async function runBulk(intent: BulkIntent) {
+    setRunning(true)
+    try {
+      let done = 0
+      let skipped = 0
+      let more = false
+      if (intent.ids) {
+        for (let i = 0; i < intent.ids.length; i += BULK_MESSAGE_LIMIT) {
+          const page = await api.bulk({
+            action: intent.action,
+            ids: intent.ids.slice(i, i + BULK_MESSAGE_LIMIT),
+          })
+          done += page.done
+          skipped += page.skipped
+        }
+      } else {
+        ;({ done, skipped, more } = await runFilterAction(api.bulk, intent.action, status))
+      }
+      const summary = bulkSummary(intent.action, done, skipped)
+      if (done > 0) toast.success(more ? `${summary} More remain, run it again.` : summary)
+      else toast.error(summary)
+      intent.clear?.()
+    } catch (err) {
+      errorToast(err, "The bulk action failed")
+    } finally {
+      setRunning(false)
+      queryClient.invalidateQueries({ queryKey: ["sapi-messages"] })
+    }
+  }
+
+  function startBulk(intent: BulkIntent) {
+    if (intent.action === "retry") void runBulk(intent)
+    else setConfirming(intent)
+  }
 
   const exportColumns: ExportColumn<Message>[] = [
     { key: "id", label: "ID", accessor: (m) => m.id },
@@ -1588,15 +1703,27 @@ export function Messages({ api }: { api: Api }) {
               ))}
           </SelectContent>
         </Select>
-        <Button
-          variant="outline"
-          size="sm"
-          className="ml-auto"
-          onClick={() => setExportOpen(true)}
-          disabled={rows.length === 0}
-        >
-          <DownloadIcon className="size-4" /> Export
-        </Button>
+        <div className="ml-auto flex flex-wrap gap-2">
+          {filterActions.map((action) => (
+            <Button
+              key={action}
+              variant="outline"
+              size="sm"
+              disabled={running || rows.length === 0}
+              onClick={() => startBulk({ action })}
+            >
+              {BULK_ACTION_ICON[action]} {FILTER_ACTION_LABEL[action]}
+            </Button>
+          ))}
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setExportOpen(true)}
+            disabled={rows.length === 0}
+          >
+            <DownloadIcon className="size-4" /> Export
+          </Button>
+        </div>
       </div>
       <DataExportDialog
         open={exportOpen}
@@ -1633,10 +1760,73 @@ export function Messages({ api }: { api: Api }) {
           fillHeight
           emptyText="No events match."
           initialPageSize={20}
+          getRowId={(m) => String(m.id)}
+          bulkActions={(selected, clear) =>
+            (["retry", "release", "delete"] as const).map((action) => {
+              const ids = applicableIds(action, selected)
+              if (ids.length === 0) return null
+              return (
+                <Button
+                  key={action}
+                  variant={action === "delete" ? "destructive" : "outline"}
+                  size="sm"
+                  className="h-7"
+                  disabled={running}
+                  onClick={() => startBulk({ action, ids, clear })}
+                >
+                  {BULK_ACTION_ICON[action]} {BULK_ACTION_LABEL[action]} {ids.length}
+                </Button>
+              )
+            })
+          }
         />
       )}
+      <ConfirmDialog
+        open={confirming !== null}
+        onOpenChange={(open) => !open && setConfirming(null)}
+        title={confirming ? bulkConfirmTitle(confirming) : ""}
+        description={
+          confirming?.action === "delete"
+            ? "The messages, their content and their delivery history are removed for good. They will not be sent."
+            : "Released messages go into the queue and are sent without the check that held them, even if a recipient is on the suppression list."
+        }
+        confirmLabel={confirming?.action === "delete" ? "Delete" : "Release"}
+        onConfirm={async () => {
+          if (confirming) await runBulk(confirming)
+        }}
+      />
     </div>
   )
+}
+
+/// A bulk action waiting to run: on `ids` (a selection, cleared when done)
+/// or, without ids, on everything matching the status filter.
+type BulkIntent = { action: BulkMessageAction; ids?: number[]; clear?: () => void }
+
+const BULK_ACTION_LABEL: Record<BulkMessageAction, string> = {
+  retry: "Retry",
+  release: "Release",
+  delete: "Delete",
+}
+
+const FILTER_ACTION_LABEL: Record<BulkMessageAction, string> = {
+  retry: "Retry all soft-failed",
+  release: "Release all held",
+  delete: "Delete all held",
+}
+
+const BULK_ACTION_ICON: Record<BulkMessageAction, ReactNode> = {
+  retry: <RefreshCwIcon className="size-4" />,
+  release: <SendHorizontalIcon className="size-4" />,
+  delete: <Trash2Icon className="size-4" />,
+}
+
+/// The other filters (tag, stream, search, time) narrow the list only; the
+/// "all" actions reach every held message of the server, and say so.
+function bulkConfirmTitle(intent: BulkIntent): string {
+  const verb = intent.action === "delete" ? "Delete" : "Release"
+  if (!intent.ids) return `${verb} every held message of this server?`
+  return `${verb} ${intent.ids.length} held ${intent.ids.length === 1 ? "message" : "messages"}?`
 }
 
 // ------------------------------------------------------------ API logs

@@ -197,35 +197,7 @@ impl ReverseDnsResolver for HickoryReverseDnsResolver {
     }
 }
 
-/// Whether receivers could see `address` as the sender: not private,
-/// loopback, link-local, unspecified, multicast or (IPv4) carrier-grade NAT.
-pub fn is_public(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(v4) => is_public_v4(v4),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => is_public_v4(v4),
-            None => {
-                let first = v6.segments()[0];
-                !(v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || (first & 0xfe00) == 0xfc00 // unique local fc00::/7
-                    || (first & 0xffc0) == 0xfe80) // link-local fe80::/10
-            }
-        },
-    }
-}
-
-fn is_public_v4(v4: Ipv4Addr) -> bool {
-    let [a, b, ..] = v4.octets();
-    !(v4.is_private()
-        || v4.is_loopback()
-        || v4.is_link_local()
-        || v4.is_unspecified()
-        || v4.is_broadcast()
-        || v4.is_multicast()
-        || (a == 100 && (64..128).contains(&b))) // carrier-grade NAT 100.64/10
-}
+pub use camelmailer_core::net::is_public;
 
 /// Check one address: a PTR record whose name resolves back to it.
 pub async fn check_address(
