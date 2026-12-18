@@ -432,18 +432,35 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
     }
 }
 
+/// The rustls crypto provider of this workspace: *ring*.
+///
+/// rustls 0.23.48 deprecates the *ring* provider because it has no
+/// post-quantum key exchange; aws-lc-rs has one but needs CMake and a C
+/// toolchain in every build, including the musl images. Moving to it is its
+/// own change, so the deprecation is allowed here, in one place per crate.
+#[allow(deprecated)]
+pub fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 fn tls_connector(mode: TlsMode) -> TlsConnector {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let provider = Arc::new(ring_provider());
+    let _ = ring_provider().install_default();
     let config = match mode {
-        TlsMode::AcceptAny => rustls::ClientConfig::builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
-            .with_no_client_auth(),
+        TlsMode::AcceptAny => {
+            rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("ring supports the default protocol versions")
+                .dangerous()
+                .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
+                .with_no_client_auth()
+        }
         _ => {
             let mut roots = rustls::RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            rustls::ClientConfig::builder()
+            rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(ring_provider()))
+                .with_safe_default_protocol_versions()
+                .expect("ring supports the default protocol versions")
                 .with_root_certificates(roots)
                 .with_no_client_auth()
         }

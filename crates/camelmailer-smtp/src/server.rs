@@ -265,12 +265,23 @@ impl<S: AsyncRead + AsyncWrite + Unpin> LineStream<S> {
     }
 }
 
+/// The rustls crypto provider of this workspace: *ring*.
+///
+/// rustls 0.23.48 deprecates the *ring* provider because it has no
+/// post-quantum key exchange; aws-lc-rs has one but needs CMake and a C
+/// toolchain in every build, including the musl images. Moving to it is its
+/// own change, so the deprecation is allowed here, in one place per crate.
+#[allow(deprecated)]
+pub fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 fn load_tls_acceptor(
     certificate_path: &str,
     private_key_path: &str,
 ) -> std::io::Result<TlsAcceptor> {
     // rustls needs a process-wide crypto provider; installing twice is fine.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = ring_provider().install_default();
 
     let certificates = CertificateDer::pem_file_iter(certificate_path)
         .map_err(pem_error)?
@@ -278,7 +289,9 @@ fn load_tls_acceptor(
         .map_err(pem_error)?;
     let private_key = PrivateKeyDer::from_pem_file(private_key_path).map_err(pem_error)?;
 
-    let config = rustls::ServerConfig::builder()
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(std::io::Error::other)?
         .with_no_client_auth()
         .with_single_cert(certificates, private_key)
         .map_err(std::io::Error::other)?;

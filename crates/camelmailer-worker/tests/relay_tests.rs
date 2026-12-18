@@ -16,15 +16,19 @@ trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
 
 fn self_signed_acceptor() -> TlsAcceptor {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = camelmailer_worker::smtp_client::ring_provider().install_default();
     let certified = rcgen::generate_simple_self_signed(vec!["relay.example".into()]).unwrap();
     let cert = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
     let key =
         rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der()).unwrap();
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        camelmailer_worker::smtp_client::ring_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert], key)
+    .unwrap();
     TlsAcceptor::from(Arc::new(config))
 }
 
