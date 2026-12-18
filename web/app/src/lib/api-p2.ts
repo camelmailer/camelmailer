@@ -12,6 +12,7 @@ import { useQuery } from "@tanstack/react-query"
 import {
   adminApi,
   api,
+  messagingAuth,
   serverApi,
   type DnsRecord,
   type Domain,
@@ -30,23 +31,19 @@ export function getDomain(org: string, server: string, name: string) {
 
 // ------------------------------------------- per-server messaging API
 
-/// The per-server messaging API bound to the first usable API
-/// credential of the server — the same rule MessagingShell and the
-/// DMARC view apply. `api` stays null while the credentials load or
-/// when the server has no active API credential.
+/// The per-server messaging API bound to the server's messaging access
+/// (`messagingAuth`: an API key, or the session for viewers), the same
+/// rule MessagingShell and the DMARC view apply. `api` stays null while
+/// the credentials load or when the server has no active API credential.
 export function useServerMessagingApi(org: string, server: string) {
   const credentials = useQuery({
     queryKey: ["credentials", org, server],
     queryFn: () => adminApi.credentials(org, server).list(),
   })
-  const apiKey = useMemo(
-    () =>
-      credentials.data?.credentials.find(
-        (credential) => credential.type === "API" && !credential.hold,
-      )?.key ?? null,
-    [credentials.data],
-  )
-  const sapi = useMemo(() => (apiKey ? serverApi(apiKey) : null), [apiKey])
+  const sapi = useMemo(() => {
+    const auth = messagingAuth(credentials.data?.credentials, org, server)
+    return auth ? serverApi(auth) : null
+  }, [credentials.data, org, server])
   return { api: sapi, isLoading: credentials.isLoading }
 }
 

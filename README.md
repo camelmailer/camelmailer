@@ -145,7 +145,8 @@ rows without context, rejected cross-tenant writes, and unfiltered
 `UPDATE`/`DELETE` confined to the tenant — plus an end-to-end test driving a
 full SMTP session into Postgres. Set `CAMELMAILER_TEST_DATABASE_URL` (a role
 with CREATEDB) to run them; they skip otherwise. Each test creates its own
-throwaway database and runs the embedded migrations.
+throwaway database, runs the embedded migrations and drops the database again
+when it ends, also when it fails.
 
 The SMTP session is a pure protocol state machine covering PROXY protocol,
 HELO/EHLO capability framing, STARTTLS gating of AUTH,
@@ -161,7 +162,7 @@ suite (`crates/camelmailer-smtp/tests/session_tests.rs`).
 
 ```bash
 cargo test              # all crates (Postgres tests skip without CAMELMAILER_TEST_DATABASE_URL)
-CAMELMAILER_TEST_DATABASE_URL=postgres://user:pass@localhost:5432/cm_test cargo test
+CAMELMAILER_TEST_DATABASE_URL=postgres://cmtests:cmtests@localhost:5432/cm_test cargo test
 cargo clippy --workspace --all-targets
 
 cargo run -p camelmailer -- version
@@ -170,6 +171,24 @@ CAMELMAILER_CONFIG_FILE_PATH=config/camelmailer.yml cargo run -p camelmailer -- 
 CAMELMAILER_CONFIG_FILE_PATH=config/camelmailer.yml cargo run -p camelmailer -- smtp-server
 CAMELMAILER_CONFIG_FILE_PATH=config/camelmailer.yml cargo run -p camelmailer -- web-server
 ```
+
+A local test PostgreSQL in Docker needs a larger `/dev/shm` than the 64 MB
+Docker default. The suite runs many tests in parallel, each with its own
+database and connections, and PostgreSQL answers `could not resize shared
+memory segment` once the 64 MB are used up. Start it with `--shm-size=1g`. The
+tests need a role without SUPERUSER (superusers bypass row-level security), so
+create one with CREATEDB:
+
+```bash
+docker run -d --name cm-testpg --shm-size=1g -p 5432:5432 \
+  -e POSTGRES_PASSWORD=postgres postgres:16-alpine
+docker exec cm-testpg psql -U postgres \
+  -c "CREATE ROLE cmtests LOGIN PASSWORD 'cmtests' NOSUPERUSER CREATEDB" \
+  -c "CREATE DATABASE cm_test OWNER cmtests"
+```
+
+A test run that is killed (Ctrl-C) cannot drop its databases. The next run
+removes `cm_test_*` databases that are older than an hour.
 
 With `postgres.enabled: true` (or `DATABASE_URL` set) both servers run
 against PostgreSQL; otherwise they fall back to non-persistent in-memory
@@ -199,8 +218,9 @@ unchanged (`postal:` group alias, `POSTAL_CONFIG_FILE_PATH`).
   configured relays or MX lookup, retries soft failures with exponential
   backoff, records every attempt in `deliveries`, and fires webhooks
   (MessageSent/MessageDelayed/MessageDeliveryFailed/MessageHeld/MessageBounced,
-  plus MessageLoaded/MessageLinkClicked from tracking and MessageComplained
-  from feedback-loop reports).
+  plus MessageLoaded/MessageLinkClicked from tracking, MessageComplained
+  from feedback-loop reports and MessageHoldCancelled when a hold is
+  cancelled).
   With a usable return-path domain, outgoing SMTP uses the server's return
   path and carries an `X-CamelMailer-MsgID` token so returned DSNs can update
   the original message.
@@ -260,7 +280,7 @@ Server API surface:
 | Self / probe | `GET /`, `GET /ping` |
 | Send | `POST /messages`, `POST /messages/batch` — builds MIME, authorises the From-domain, fans out one stored message per recipient; DKIM + tracking are applied by the worker at delivery time |
 | Send with template | `POST /messages/with_template`, `POST /messages/with_template/batch` |
-| Messages | `GET /messages` (filter: `scope/status/tag/stream/query`, paged), `GET /messages/{id}` (+ deliveries), `/deliveries`, `/opens`, `/clicks`, `/raw` (base64; 404 in privacy mode) |
+| Messages | `GET /messages` (filter: `scope/status/tag/stream/query`, paged), `GET /messages/{id}` (+ deliveries), `/deliveries`, `/opens`, `/clicks`, `/raw` (base64; 404 in privacy mode), `POST /messages/{id}/retry`, `POST /messages/{id}/release` and `DELETE /messages/{id}` (held mail), `POST /messages/bulk` |
 | Statistics | `GET /stats` (status + open/click counters, `?from/&to`), `GET /stats/deliveries` (outbound queue depth) |
 | Bounces | `GET /bounces`, `GET /bounces/{id}` |
 | Message streams | `GET/POST /streams`, `GET/PATCH /streams/{permalink}`, `POST /streams/{permalink}/archive` |

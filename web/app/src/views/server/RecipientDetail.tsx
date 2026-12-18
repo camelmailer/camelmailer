@@ -1,21 +1,24 @@
 "use client"
 
-// Recipient detail — one screen that answers "the customer says the
-// mail never arrived": a mini reputation (sent/delivered/failed/held),
-// and a vertical event history of every message to this address with
-// expandable per-delivery SMTP details. Linked from the Messages list
-// and the suppression list.
+// Recipients. The list shows everyone this server sent to in a time window
+// (24 hours to 90 days), aggregated and paged by the server API. The detail
+// answers "the customer says the mail never arrived": counts per outcome in
+// the window, and the messages to this address in the same window, paged,
+// with expandable per-delivery SMTP details. Linked from the Messages list and
+// the suppression list.
 
-import { useMemo, useState } from "react"
+import { useState } from "react"
 import Link from "next/link"
 import { useRouter } from "next/navigation"
-import { useQuery } from "@tanstack/react-query"
+import { keepPreviousData, useQuery } from "@tanstack/react-query"
 import {
   ChevronDownIcon,
+  ChevronLeftIcon,
   ChevronRightIcon,
   DownloadIcon,
   KeyRoundIcon,
   MailIcon,
+  SearchIcon,
 } from "lucide-react"
 import { formatDate, PageHeader } from "@/components/shared"
 import { Page } from "@/components/page"
@@ -26,18 +29,62 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
 import { DataTable, type DataTableColumn } from "@/components/ui/data-table"
+import { Input } from "@/components/ui/input"
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select"
 import { cn } from "@/lib/utils"
-import { serverApi, type Message } from "@/lib/api"
+import { ApiError, serverApi, type Message, type Recipient } from "@/lib/api"
 import { relativeTime } from "@/lib/api-p1"
 import { recipientHref, useServerMessagingApi } from "@/lib/api-p2"
+import {
+  DEFAULT_RECIPIENT_RANGE,
+  fetchAllPages,
+  RECIPIENT_RANGES,
+  recipientFailed,
+  recipientMessagesParams,
+  recipientParams,
+  recipientRangeLabel,
+  recipientWindow,
+  type RecipientRange,
+  type RecipientSortKey,
+} from "@/lib/recipients"
 import { SendMessageButton } from "@/views/server/Messaging"
 
 type Api = ReturnType<typeof serverApi>
 
-// ------------------------------------------------------------- helpers
+/// The time range picker shared by the list and the detail.
+function RangeSelect({
+  value,
+  onChange,
+}: {
+  value: RecipientRange
+  onChange: (value: RecipientRange) => void
+}) {
+  return (
+    <Select value={value} onValueChange={(v) => onChange(v as RecipientRange)}>
+      <SelectTrigger size="sm" className="w-40" aria-label="Time range">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        {RECIPIENT_RANGES.map((r) => (
+          <SelectItem key={r.value} value={r.value}>
+            {r.label}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  )
+}
 
-const failed = (m: Message) =>
-  m.status === "Bounced" || m.status === "HardFail" || m.bounce === true
+/// A recipient's latest status as the same pill the message rows use.
+function LatestPill({ status }: { status: string }) {
+  return <MessagePill message={{ status, held: status === "Held" }} />
+}
 
 // ------------------------------------------------------------ timeline
 
@@ -130,6 +177,8 @@ function TimelineItem({
 
 // ---------------------------------------------------------------- view
 
+const HISTORY_PAGE_SIZE = 25
+
 export function RecipientDetail({
   org,
   server,
@@ -141,28 +190,54 @@ export function RecipientDetail({
 }) {
   const { api, isLoading } = useServerMessagingApi(org, server)
   const router = useRouter()
+  const [range, setRange] = useState<RecipientRange>(DEFAULT_RECIPIENT_RANGE)
+  const [page, setPage] = useState(1)
+  // The instant the window ends. Counts and history read the same window, so
+  // the history lists exactly the messages the counts are made of. It moves
+  // when the range changes.
+  const [windowEnd, setWindowEnd] = useState(() => new Date())
+  const changeRange = (next: RecipientRange) => {
+    setRange(next)
+    setWindowEnd(new Date())
+    setPage(1)
+  }
 
-  const messagesQuery = useQuery({
-    queryKey: ["recipient-messages", org, server, email],
-    // substring match on subject/addresses — narrowed to the exact
-    // recipient below
-    queryFn: () =>
-      api!.messages(`?scope=outgoing&per_page=100&query=${encodeURIComponent(email)}`),
+  // Counts over the window. A 404 means no outgoing message to this address
+  // in the window, shown as zeros.
+  const summaryQuery = useQuery({
+    queryKey: ["recipient-summary", org, server, email, range, windowEnd.getTime()],
+    queryFn: async () => {
+      const { from, to } = recipientWindow(range, windowEnd)
+      const params = `?${new URLSearchParams({ from, to }).toString()}`
+      try {
+        return (await api!.recipient(email, params)).recipient
+      } catch (error) {
+        if (error instanceof ApiError && error.status === 404) return null
+        throw error
+      }
+    },
     enabled: api !== null,
   })
-  const messages = useMemo(
-    () =>
-      (messagesQuery.data?.messages ?? []).filter(
-        (message) => message.rcpt_to.toLowerCase() === email.toLowerCase(),
-      ),
-    [messagesQuery.data, email],
-  )
 
-  const kpis: [string, number][] = [
-    ["Messages", messages.length],
-    ["Delivered", messages.filter((m) => m.status === "Sent" && !m.held).length],
-    ["Failed", messages.filter(failed).length],
-    ["Held", messages.filter((m) => m.held).length],
+  // Every message to exactly this address in the window, newest first, paged.
+  const messagesQuery = useQuery({
+    queryKey: ["recipient-messages", org, server, email, range, windowEnd.getTime(), page],
+    queryFn: () =>
+      api!.messages(recipientMessagesParams(email, range, page, HISTORY_PAGE_SIZE, windowEnd)),
+    enabled: api !== null,
+    placeholderData: keepPreviousData,
+  })
+  const messages = messagesQuery.data?.messages ?? []
+  const pagination = messagesQuery.data?.pagination
+
+  const summary = summaryQuery.data
+  const kpis: [string, number | undefined][] = [
+    ["Messages", summary === null ? 0 : summary?.messages],
+    ["Delivered", summary === null ? 0 : summary?.sent],
+    ["Failed", summary === null ? 0 : summary && recipientFailed(summary)],
+    ["Held", summary === null ? 0 : summary?.held],
+    ["Opens", summary === null ? 0 : summary?.opens],
+    ["Clicks", summary === null ? 0 : summary?.clicks],
   ]
 
   return (
@@ -170,12 +245,10 @@ export function RecipientDetail({
       header={
         <PageHeader
           className="mb-0 items-start"
-          backHref={`/orgs/${org}/servers/${server}/messaging`}
-          backLabel="Messages"
+          backHref={`/orgs/${org}/servers/${server}/recipients`}
+          backLabel="Recipients"
           title={email}
-          description={`Delivery history on this server (last ${
-            messagesQuery.data ? 100 : "…"
-          } messages)`}
+          description="Delivery history of this address on this server."
           action={
             <SendMessageButton
               org={org}
@@ -201,17 +274,33 @@ export function RecipientDetail({
         />
       ) : (
         <>
-          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <div className="flex flex-wrap items-center gap-2">
+            <RangeSelect value={range} onChange={changeRange} />
+            <span className="text-sm text-muted-foreground">
+              Counts and history for messages sent in the {recipientRangeLabel(range).toLowerCase()}.
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
             {kpis.map(([label, value]) => (
               <Card key={label}>
                 <CardContent className="p-4">
                   <p className="text-xs text-muted-foreground">{label}</p>
                   <p className="text-2xl font-semibold tabular-nums">
-                    {messagesQuery.data ? value : "—"}
+                    {value === undefined ? "–" : value.toLocaleString()}
                   </p>
                 </CardContent>
               </Card>
             ))}
+          </div>
+
+          <div className="flex flex-wrap items-baseline justify-between gap-2 pt-2">
+            <h2 className="text-sm font-medium">Messages to this address</h2>
+            {pagination && pagination.total > 0 && (
+              <span className="text-sm text-muted-foreground tabular-nums">
+                {pagination.total.toLocaleString()} message{pagination.total === 1 ? "" : "s"},
+                newest first
+              </span>
+            )}
           </div>
 
           {messagesQuery.isLoading || isLoading ? (
@@ -220,24 +309,54 @@ export function RecipientDetail({
             <EmptyState
               icon={MailIcon}
               title="No messages to this address"
-              description="Nothing in the recent history of this server was sent to this recipient."
+              description={`This server sent nothing to this recipient in the ${recipientRangeLabel(range).toLowerCase()}.`}
             >
               <SendMessageButton org={org} server={server} variant="outline" defaultTo={email} />
             </EmptyState>
           ) : (
             api && (
-              <ol className="relative ml-1.5 border-l">
-                {messages.map((message) => (
-                  <TimelineItem
-                    key={message.id}
-                    api={api}
-                    message={message}
-                    onOpen={() =>
-                      router.push(`/orgs/${org}/servers/${server}/messaging/${message.id}`)
-                    }
-                  />
-                ))}
-              </ol>
+              <>
+                <ol
+                  className={cn(
+                    "relative ml-1.5 border-l",
+                    messagesQuery.isPlaceholderData && "opacity-60",
+                  )}
+                >
+                  {messages.map((message) => (
+                    <TimelineItem
+                      key={message.id}
+                      api={api}
+                      message={message}
+                      onOpen={() =>
+                        router.push(`/orgs/${org}/servers/${server}/messaging/${message.id}`)
+                      }
+                    />
+                  ))}
+                </ol>
+                {pagination && pagination.total_pages > 1 && (
+                  <div className="flex items-center justify-end gap-2 text-sm text-muted-foreground">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setPage((p) => Math.max(1, p - 1))}
+                      disabled={page <= 1}
+                    >
+                      <ChevronLeftIcon className="size-4" /> Newer
+                    </Button>
+                    <span className="tabular-nums">
+                      Page {page} of {pagination.total_pages}
+                    </span>
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={() => setPage((p) => p + 1)}
+                      disabled={page >= pagination.total_pages}
+                    >
+                      Older <ChevronRightIcon className="size-4" />
+                    </Button>
+                  </div>
+                )}
+              </>
             )
           )}
         </>
@@ -249,57 +368,101 @@ export function RecipientDetail({
 
 // ---------------------------------------------------------------- list
 
-type RecipientRow = {
-  address: string
-  count: number
-  last: string
-  status: string
-  held: boolean
+const STATUS_FILTERS = [
+  { value: "all", label: "Any last status" },
+  { value: "Sent", label: "Delivered" },
+  { value: "Pending", label: "Queued" },
+  { value: "Held", label: "Held" },
+  { value: "SoftFail", label: "Soft fail" },
+  { value: "HardFail", label: "Hard fail" },
+  { value: "Bounced", label: "Bounced" },
+]
+
+/// Column ids that sort on the server, and the API sort they map to.
+const SORT_BY_COLUMN: Record<string, RecipientSortKey> = {
+  messages: "messages",
+  last: "last_activity",
 }
 
+const EXPORT_PAGE_SIZE = 100
+
 /// The standalone Recipients view (its own sidebar item, after Messaging):
-/// the distinct addresses this server has sent to recently, with a message
-/// count, latest status and last activity. Each row opens the recipient
-/// detail. Derived from the recent outgoing messages — the server API has no
-/// dedicated recipients endpoint.
+/// the distinct addresses this server sent to in a time window, with counts
+/// per outcome, the latest status and the last activity. The server
+/// aggregates, sorts and pages; each row opens the recipient detail.
 export function RecipientsList({ org, server }: { org: string; server: string }) {
   const { api, isLoading } = useServerMessagingApi(org, server)
   const [exportOpen, setExportOpen] = useState(false)
-  const messagesQuery = useQuery({
-    queryKey: ["recipients-list", org, server],
-    queryFn: () => api!.messages("?scope=outgoing&per_page=100"),
+  const [range, setRange] = useState<RecipientRange>(DEFAULT_RECIPIENT_RANGE)
+  const [query, setQuery] = useState("")
+  const [status, setStatus] = useState("all")
+  const [sortColumn, setSortColumn] = useState<keyof typeof SORT_BY_COLUMN>("last")
+  const [pagination, setPagination] = useState({ pageIndex: 0, pageSize: 20 })
+  const sort = SORT_BY_COLUMN[sortColumn]
+
+  // Any filter change starts again at the first page.
+  const firstPage = () => setPagination((p) => ({ ...p, pageIndex: 0 }))
+
+  const listQuery = useQuery({
+    queryKey: [
+      "recipients-list",
+      org,
+      server,
+      range,
+      query.trim(),
+      status,
+      sort,
+      pagination.pageIndex,
+      pagination.pageSize,
+    ],
+    // The window is computed when the request runs, so the cache key holds
+    // the range rather than a moving instant.
+    queryFn: () =>
+      api!.recipients(
+        recipientParams(
+          {
+            range,
+            query,
+            status,
+            sort,
+            page: pagination.pageIndex + 1,
+            perPage: pagination.pageSize,
+          },
+          new Date(),
+        ),
+      ),
     enabled: api !== null,
+    placeholderData: keepPreviousData,
+  })
+  const rows = listQuery.data?.recipients ?? []
+  const totals = listQuery.data?.totals
+
+  // Export the whole filtered result, not only the visible page.
+  const loadAllRows = () => {
+    const now = new Date()
+    return fetchAllPages(async (page) => {
+      const data = await api!.recipients(
+        recipientParams({ range, query, status, sort, page, perPage: EXPORT_PAGE_SIZE }, now),
+      )
+      return { items: data.recipients, totalPages: data.pagination.total_pages }
+    })
+  }
+
+  const count = (key: keyof Recipient, header: string): DataTableColumn<Recipient> => ({
+    id: key,
+    header,
+    enableSorting: false,
+    accessorFn: (r) => r[key],
+    cell: ({ row }) => (
+      <span className="tabular-nums">{Number(row.original[key]).toLocaleString()}</span>
+    ),
   })
 
-  const rows = useMemo<RecipientRow[]>(() => {
-    const map = new Map<string, RecipientRow>()
-    for (const m of messagesQuery.data?.messages ?? []) {
-      const key = m.rcpt_to.toLowerCase()
-      const current = map.get(key)
-      if (!current) {
-        map.set(key, {
-          address: m.rcpt_to,
-          count: 1,
-          last: m.created_at,
-          status: m.status ?? "",
-          held: !!m.held,
-        })
-      } else {
-        current.count += 1
-        if (m.created_at > current.last) {
-          current.last = m.created_at
-          current.status = m.status ?? ""
-          current.held = !!m.held
-        }
-      }
-    }
-    return [...map.values()].sort((a, b) => b.last.localeCompare(a.last))
-  }, [messagesQuery.data])
-
-  const columns: DataTableColumn<RecipientRow>[] = [
+  const columns: DataTableColumn<Recipient>[] = [
     {
       id: "address",
       header: "Recipient",
+      enableSorting: false,
       accessorFn: (r) => r.address,
       cell: ({ row }) => (
         <Link
@@ -313,38 +476,66 @@ export function RecipientsList({ org, server }: { org: string; server: string })
     {
       id: "messages",
       header: "Messages",
-      accessorFn: (r) => r.count,
-      cell: ({ row }) => <span className="tabular-nums">{row.original.count}</span>,
+      accessorFn: (r) => r.messages,
+      cell: ({ row }) => (
+        <span className="tabular-nums">{row.original.messages.toLocaleString()}</span>
+      ),
     },
+    count("sent", "Delivered"),
+    {
+      id: "failed",
+      header: "Failed",
+      enableSorting: false,
+      accessorFn: (r) => recipientFailed(r),
+      cell: ({ row }) => (
+        <span className="tabular-nums">{recipientFailed(row.original).toLocaleString()}</span>
+      ),
+    },
+    count("soft_fail", "Soft fail"),
+    count("held", "Held"),
+    count("opens", "Opens"),
+    count("clicks", "Clicks"),
     {
       id: "status",
       header: "Last status",
-      accessorFn: (r) => r.status,
-      cell: ({ row }) => (
-        <MessagePill message={{ status: row.original.status, held: row.original.held }} />
-      ),
+      enableSorting: false,
+      accessorFn: (r) => r.latest_status,
+      cell: ({ row }) => <LatestPill status={row.original.latest_status} />,
     },
     {
       id: "last",
       header: "Last activity",
-      accessorFn: (r) => r.last,
+      accessorFn: (r) => r.last_message_at,
       cell: ({ row }) => (
         <span
           className="whitespace-nowrap text-muted-foreground"
-          title={formatDate(row.original.last)}
+          title={formatDate(row.original.last_message_at)}
         >
-          {relativeTime(row.original.last)}
+          {relativeTime(row.original.last_message_at)}
         </span>
       ),
     },
   ]
 
-  const exportColumns: ExportColumn<RecipientRow>[] = [
+  const exportColumns: ExportColumn<Recipient>[] = [
     { key: "address", label: "Recipient", accessor: (r) => r.address },
-    { key: "count", label: "Messages", accessor: (r) => r.count },
-    { key: "status", label: "Last status", accessor: (r) => r.status },
-    { key: "last", label: "Last activity", accessor: (r) => r.last },
+    { key: "messages", label: "Messages", accessor: (r) => r.messages },
+    { key: "sent", label: "Delivered", accessor: (r) => r.sent },
+    { key: "pending", label: "Queued", accessor: (r) => r.pending },
+    { key: "held", label: "Held", accessor: (r) => r.held },
+    { key: "soft_fail", label: "Soft fail", accessor: (r) => r.soft_fail },
+    { key: "hard_fail", label: "Hard fail", accessor: (r) => r.hard_fail },
+    { key: "bounced", label: "Bounced", accessor: (r) => r.bounced },
+    { key: "opens", label: "Opens", accessor: (r) => r.opens },
+    { key: "clicks", label: "Clicks", accessor: (r) => r.clicks },
+    { key: "latest_status", label: "Last status", accessor: (r) => r.latest_status },
+    { key: "first_message_at", label: "First message", accessor: (r) => r.first_message_at },
+    { key: "last_message_at", label: "Last activity", accessor: (r) => r.last_message_at },
   ]
+
+  const description = totals
+    ? `${totals.recipients.toLocaleString()} recipient${totals.recipients === 1 ? "" : "s"} and ${totals.messages.toLocaleString()} message${totals.messages === 1 ? "" : "s"} in the ${recipientRangeLabel(range).toLowerCase()}.`
+    : "Everyone this server sent to, with their latest delivery status."
 
   return (
     <Page
@@ -352,14 +543,14 @@ export function RecipientsList({ org, server }: { org: string; server: string })
       header={
         <PageHeader
           title="Recipients"
-          description="Everyone this server has sent to recently, with their latest delivery status."
+          description={description}
           className="mb-0"
           action={
             <Button
               variant="outline"
               size="sm"
               onClick={() => setExportOpen(true)}
-              disabled={rows.length === 0}
+              disabled={!totals || totals.recipients === 0}
             >
               <DownloadIcon className="size-4" /> Export
             </Button>
@@ -371,9 +562,11 @@ export function RecipientsList({ org, server }: { org: string; server: string })
         open={exportOpen}
         onOpenChange={setExportOpen}
         title="Export recipients"
-        filename={`recipients-${server}`}
+        description={`Download all ${(totals?.recipients ?? 0).toLocaleString()} recipients that match the current filters, in the ${recipientRangeLabel(range).toLowerCase()}.`}
+        filename={`recipients-${server}-${range}`}
         columns={exportColumns}
-        rows={rows}
+        loadRows={loadAllRows}
+        rowCount={totals?.recipients ?? 0}
       />
       {!api && !isLoading ? (
         <EmptyState
@@ -387,15 +580,73 @@ export function RecipientsList({ org, server }: { org: string; server: string })
         />
       ) : (
         <div className="flex min-h-0 flex-1 flex-col">
+          <div className="mb-3 flex shrink-0 flex-wrap items-center gap-2">
+            <div className="relative w-full md:w-1/3">
+              <SearchIcon className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-muted-foreground" />
+              <Input
+                className="h-8 pl-9"
+                placeholder="Search recipients…"
+                value={query}
+                onChange={(e) => {
+                  setQuery(e.target.value)
+                  firstPage()
+                }}
+              />
+            </div>
+            <RangeSelect
+              value={range}
+              onChange={(value) => {
+                setRange(value)
+                firstPage()
+              }}
+            />
+            <Select
+              value={status}
+              onValueChange={(value) => {
+                setStatus(value)
+                firstPage()
+              }}
+            >
+              <SelectTrigger size="sm" className="w-40" aria-label="Last status">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                {STATUS_FILTERS.map((s) => (
+                  <SelectItem key={s.value} value={s.value}>
+                    {s.label}
+                  </SelectItem>
+                ))}
+              </SelectContent>
+            </Select>
+          </div>
           <DataTable
             columns={columns}
             data={rows}
-            loading={messagesQuery.isLoading || isLoading}
+            loading={listQuery.isLoading || isLoading}
             fillHeight
-            searchKeys={["address"]}
-            searchPlaceholder="Search recipients…"
-            emptyText="No recipients yet."
-            initialPageSize={20}
+            searchable={false}
+            emptyText={
+              query || status !== "all"
+                ? "No recipients match these filters."
+                : `No messages sent in the ${recipientRangeLabel(range).toLowerCase()}.`
+            }
+            getRowId={(r) => r.address.toLowerCase()}
+            manual={{
+              rowCount: totals?.recipients ?? 0,
+              pagination,
+              onPaginationChange: (next) =>
+                setPagination(
+                  next.pageSize !== pagination.pageSize ? { ...next, pageIndex: 0 } : next,
+                ),
+              sorting: [{ id: sortColumn, desc: true }],
+              onSortingChange: (next) => {
+                const id = next[0]?.id
+                if (id && id in SORT_BY_COLUMN) {
+                  setSortColumn(id as keyof typeof SORT_BY_COLUMN)
+                  firstPage()
+                }
+              },
+            }}
           />
         </div>
       )}

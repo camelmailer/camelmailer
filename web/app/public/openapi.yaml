@@ -9,7 +9,7 @@ info:
 
     | Surface | Base path | Auth |
     |---|---|---|
-    | **Messaging** (send + read mail, streams, templates, stats) | `/api/v2/server` | `X-Server-API-Key` — an API credential of one mail server |
+    | **Messaging** (send + read mail, streams, templates, stats) | `/api/v2/server` | `X-Server-API-Key` (an API credential of one mail server), or a user session (`Authorization: Bearer` plus `X-CamelMailer-Server: {org}/{server}`), RBAC-scoped |
     | **Management** (organizations, servers, domains, credentials, …) | `/api/v2/admin` | `X-Admin-API-Key` (machine) or `Authorization: Bearer` (user session, RBAC-scoped) |
     | **Accounts** (login, sessions, 2FA, invitations, SSO) | `/api/v2/auth` | none / `Authorization: Bearer` |
 
@@ -51,6 +51,7 @@ tags:
   - name: Messages
   - name: Inbound
   - name: Stats
+  - name: Recipients
   - name: Streams
   - name: Templates
   - name: DMARC
@@ -187,7 +188,10 @@ paths:
         - { name: status, in: query, schema: { type: string } }
         - { name: tag, in: query, schema: { type: string } }
         - { name: query, in: query, description: Substring match on subject / addresses, schema: { type: string } }
+        - { name: rcpt_to, in: query, description: Exactly this recipient address, compared case-insensitively, schema: { type: string } }
         - { name: stream, in: query, description: Message-stream permalink, schema: { type: string } }
+        - { name: from, in: query, description: Only messages created at or after this instant (RFC 3339), schema: { type: string, format: date-time } }
+        - { name: to, in: query, description: Only messages created at or before this instant (RFC 3339), schema: { type: string, format: date-time } }
       responses:
         "200":
           description: Messages
@@ -206,6 +210,7 @@ paths:
                             items: { $ref: "#/components/schemas/Message" }
                           pagination: { $ref: "#/components/schemas/Pagination" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "422": { $ref: "#/components/responses/ValidationError" }
 
   /api/v2/server/messages/batch:
     post:
@@ -277,6 +282,53 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "409": { $ref: "#/components/responses/Conflict" }
 
+  /api/v2/server/messages/bulk:
+    post:
+      tags: [Messages]
+      summary: Retry, release, cancel or delete many outgoing messages
+      description: |
+        Give an `action` and either `ids` (at most 500) or a `filter` with a
+        `status` the action applies to (`Pending`, `SoftFail`, `HardFail` for
+        `retry`; `Held` for `release`, `cancel` and `delete`). A filter request acts on
+        at most `limit` matching messages (1 to 500, default 500) in id order;
+        when more match it answers `more: true` and `next_after_id`, to be sent
+        back as `filter.after_id`. Each message is handled on its own and
+        reported as `done`, or `skipped` with the error code the
+        single-message endpoint would answer. Returns
+        `{ action, results: [{ id, result, reason?, message? }], done, skipped, more, next_after_id }`.
+      security: [{ ServerApiKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action:
+                  type: string
+                  enum: [retry, release, cancel, delete]
+                ids:
+                  type: array
+                  maxItems: 500
+                  items: { type: integer, format: int64 }
+                filter:
+                  type: object
+                  required: [status]
+                  properties:
+                    status:
+                      type: string
+                      enum: [Pending, SoftFail, HardFail, Held]
+                    after_id: { type: integer, format: int64 }
+                limit:
+                  type: integer
+                  minimum: 1
+                  maximum: 500
+                  default: 500
+      responses:
+        "200": { $ref: "#/components/responses/Success" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "422": { $ref: "#/components/responses/ValidationError" }
   /api/v2/server/messages/{id}:
     get:
       tags: [Messages]
@@ -286,6 +338,26 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Success" }
         "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [Messages]
+      summary: Delete a held outgoing message
+      description: |
+        Removes a `Held` outgoing message with its deliveries, opens, clicks,
+        tracking tokens, queue entry and share links. Returns
+        `{ id, deleted: true }`.
+      security: [{ ServerApiKey: [] }]
+      parameters: [{ $ref: "#/components/parameters/MessageId" }]
+      responses:
+        "200": { $ref: "#/components/responses/Success" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: |
+            `MessageNotHeld` for a message that is not held;
+            `MessageNotOutgoing` for an incoming message.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
   /api/v2/server/messages/{id}/deliveries:
     get:
       tags: [Messages]
@@ -308,11 +380,61 @@ paths:
       parameters: [{ $ref: "#/components/parameters/MessageId" }]
       responses:
         "200": { $ref: "#/components/responses/Success" }
+        "403": { $ref: "#/components/responses/Forbidden" }
         "404": { $ref: "#/components/responses/NotFound" }
         "409":
           description: |
-            `MessageNotRetryable` for a delivered, bounced or held message;
+            `MessageNotRetryable` for a delivered, bounced, held or
+            hold-cancelled message;
             `MessageContentPurged` when data retention removed its content.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+  /api/v2/server/messages/{id}/release:
+    post:
+      tags: [Messages]
+      summary: Release a held outgoing message
+      description: |
+        Puts a `Held` outgoing message back into the queue as a manual
+        release with a fresh attempt count. The worker skips the checks that
+        hold mail (the suppression list) for it. Returns
+        `{ message, released: true }`.
+      security: [{ ServerApiKey: [] }]
+      parameters: [{ $ref: "#/components/parameters/MessageId" }]
+      responses:
+        "200": { $ref: "#/components/responses/Success" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: |
+            `MessageNotHeld` for a message that is not held;
+            `MessageNotOutgoing` for an incoming message;
+            `MessageContentPurged` when data retention removed its content.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+  /api/v2/server/messages/{id}/cancel:
+    post:
+      tags: [Messages]
+      summary: Cancel the hold on a held outgoing message
+      description: |
+        Settles a `Held` outgoing message without sending it, as Postal's
+        "Cancel hold". The message gets the status `HoldCancelled` and a
+        `HoldCancelled` delivery entry, stays in the history until data
+        retention removes it, and webhooks subscribed to
+        `MessageHoldCancelled` are called. This is final: release, delete
+        and retry refuse a cancelled message. Returns
+        `{ message, hold_cancelled: true }`.
+      security: [{ ServerApiKey: [] }]
+      parameters: [{ $ref: "#/components/parameters/MessageId" }]
+      responses:
+        "200": { $ref: "#/components/responses/Success" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: |
+            `MessageNotHeld` for a message that is not held (a cancelled
+            message included); `MessageNotOutgoing` for an incoming message.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/ErrorEnvelope" }
@@ -405,8 +527,19 @@ paths:
       tags: [Inbound]
       summary: Search inbound / held messages
       security: [{ ServerApiKey: [] }]
+      parameters:
+        - { name: page, in: query, schema: { type: integer, minimum: 1 } }
+        - { name: per_page, in: query, schema: { type: integer, maximum: 100 } }
+        - { name: status, in: query, schema: { type: string } }
+        - { name: tag, in: query, schema: { type: string } }
+        - { name: query, in: query, description: Substring match on subject / recipient, schema: { type: string } }
+        - { name: rcpt_to, in: query, description: Exactly this recipient address, compared case-insensitively, schema: { type: string } }
+        - { name: stream, in: query, description: Message-stream permalink, schema: { type: string } }
+        - { name: from, in: query, description: Only messages created at or after this instant (RFC 3339), schema: { type: string, format: date-time } }
+        - { name: to, in: query, description: Only messages created at or before this instant (RFC 3339), schema: { type: string, format: date-time } }
       responses:
         "200": { $ref: "#/components/responses/Success" }
+        "422": { $ref: "#/components/responses/ValidationError" }
   /api/v2/server/inbound/{id}:
     get:
       tags: [Inbound]
@@ -459,6 +592,93 @@ paths:
                         type: object
                         properties:
                           stats: { $ref: "#/components/schemas/Stats" }
+  /api/v2/server/recipients:
+    get:
+      tags: [Recipients]
+      summary: List recipients
+      description: |
+        The distinct outgoing recipients of the server in a time window,
+        grouped by address (case-insensitive), with message counts per
+        outcome, opens, clicks and the status of the latest message.
+
+        The window is `from` to `to` on the message creation time. `to`
+        defaults to now and `from` to 30 days before `to`. A window may
+        span at most 365 days; a longer or reversed one answers
+        `422 ValidationError`. `totals` covers every recipient that matches
+        the filters, across all pages.
+      security: [{ ServerApiKey: [] }]
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: query, in: query, description: Substring of the address (case-insensitive), schema: { type: string } }
+        - name: status
+          in: query
+          description: Only recipients whose latest message in the window has this status
+          schema: { type: string, enum: [Pending, Sent, SoftFail, HardFail, Held, Bounced] }
+        - name: sort
+          in: query
+          description: "`last_activity` (most recent message first, the default) or `messages` (most messages first)"
+          schema: { type: string, enum: [last_activity, messages], default: last_activity }
+        - { name: page, in: query, schema: { type: integer, minimum: 1 } }
+        - { name: per_page, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 25 } }
+      responses:
+        "200":
+          description: Recipients
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          recipients:
+                            type: array
+                            items: { $ref: "#/components/schemas/Recipient" }
+                          window: { $ref: "#/components/schemas/RecipientWindow" }
+                          totals:
+                            type: object
+                            properties:
+                              recipients: { type: integer, description: Recipients matching the filters }
+                              messages: { type: integer, description: Messages to those recipients in the window }
+                          pagination: { $ref: "#/components/schemas/Pagination" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+  /api/v2/server/recipients/{address}:
+    get:
+      tags: [Recipients]
+      summary: Show one recipient
+      description: >
+        The counts for one address (case-insensitive) in a time window, with
+        the same window rules as the list. An address without an outgoing
+        message in the window answers `404`. List the messages it counted
+        with `GET /api/v2/server/messages?scope=outgoing&rcpt_to=<address>`
+        and the same `from` and `to`.
+      security: [{ ServerApiKey: [] }]
+      parameters:
+        - { name: address, in: path, required: true, description: The address, URL-encoded, schema: { type: string } }
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+      responses:
+        "200":
+          description: Recipient
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          recipient: { $ref: "#/components/schemas/Recipient" }
+                          window: { $ref: "#/components/schemas/RecipientWindow" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationError" }
   /api/v2/server/stats/deliveries:
     get:
       tags: [Stats]
@@ -476,8 +696,19 @@ paths:
         `undetermined` = unclassifiable). Correlated inbound DSNs also carry
         `bounce_for_id`, the original outgoing message id.
       security: [{ ServerApiKey: [] }]
+      parameters:
+        - { name: scope, in: query, schema: { type: string, enum: [incoming, outgoing] } }
+        - { name: page, in: query, schema: { type: integer, minimum: 1 } }
+        - { name: per_page, in: query, schema: { type: integer, maximum: 100 } }
+        - { name: status, in: query, schema: { type: string } }
+        - { name: tag, in: query, schema: { type: string } }
+        - { name: query, in: query, description: Substring match on subject / recipient, schema: { type: string } }
+        - { name: rcpt_to, in: query, description: Exactly this recipient address, compared case-insensitively, schema: { type: string } }
+        - { name: from, in: query, description: Only messages created at or after this instant (RFC 3339), schema: { type: string, format: date-time } }
+        - { name: to, in: query, description: Only messages created at or before this instant (RFC 3339), schema: { type: string, format: date-time } }
       responses:
         "200": { $ref: "#/components/responses/Success" }
+        "422": { $ref: "#/components/responses/ValidationError" }
   /api/v2/server/bounces/{id}:
     get:
       tags: [Stats]
@@ -2621,7 +2852,9 @@ paths:
       description: >
         Each credential includes `last_used_at` — the last time it
         authenticated a request (API-key auth on the messaging API or
-        SMTP AUTH); null if never used.
+        SMTP AUTH); null if never used. For a viewer session `key` is null
+        on API and SMTP credentials: viewers do not see secrets (the
+        SMTP-IP address range stays visible).
       security: [{ AdminApiKey: [] }, { SessionToken: [] }]
       parameters:
         - { $ref: "#/components/parameters/Org" }
@@ -2831,7 +3064,7 @@ paths:
               properties:
                 event:
                   type: string
-                  enum: [MessageSent, MessageDelayed, MessageDeliveryFailed, MessageHeld, MessageBounced, MessageLoaded, MessageLinkClicked, MessageComplained]
+                  enum: [MessageSent, MessageDelayed, MessageDeliveryFailed, MessageHeld, MessageHoldCancelled, MessageBounced, MessageLoaded, MessageLinkClicked, MessageComplained]
       responses:
         "200": { $ref: "#/components/responses/Success" }
         "404": { $ref: "#/components/responses/NotFound" }
@@ -3713,7 +3946,21 @@ components:
       type: apiKey
       in: header
       name: X-Server-API-Key
-      description: An API credential of one mail server.
+      description: >-
+        An API credential of one mail server. Full access to that server's
+        messaging API. The dashboard uses the alternative below instead.
+    ServerSession:
+      type: apiKey
+      in: header
+      name: X-CamelMailer-Server
+      description: >-
+        `{organization permalink}/{server permalink}`, sent together with an
+        `Authorization: Bearer` user session instead of `X-Server-API-Key`.
+        Organization roles apply: every role reads; changing data (sending,
+        retry, release, cancel, delete, bulk actions, editing templates,
+        layouts, streams, subscribers and campaigns) needs `member` or
+        higher and answers 403 `Forbidden` to a viewer. Template rendering
+        stays open to viewers. A non-member gets 404.
     AdminApiKey:
       type: apiKey
       in: header
@@ -4142,7 +4389,14 @@ components:
         subject: { type: string, nullable: true }
         message_id: { type: string, nullable: true }
         tag: { type: string, nullable: true }
-        status: { type: string, nullable: true, example: Sent }
+        status:
+          type: string
+          nullable: true
+          example: Sent
+          description: >-
+            `Pending`, `Sent`, `SoftFail`, `HardFail`, `Held`,
+            `HoldCancelled` (a held message whose hold was cancelled; final,
+            never sent), `Bounced`, or `Processed` (incoming).
         bounce: { type: boolean }
         bounce_for_id:
           type: integer
@@ -4237,7 +4491,7 @@ components:
           description: Subscribed event names; empty = all events.
           items:
             type: string
-            enum: [MessageSent, MessageDelayed, MessageDeliveryFailed, MessageHeld, MessageBounced, MessageLoaded, MessageLinkClicked, MessageComplained]
+            enum: [MessageSent, MessageDelayed, MessageDeliveryFailed, MessageHeld, MessageHoldCancelled, MessageBounced, MessageLoaded, MessageLinkClicked, MessageComplained]
         headers:
           type: object
           description: |
@@ -4362,6 +4616,28 @@ components:
             pass: { type: integer }
             pass_rate: { type: number }
 
+    Recipient:
+      type: object
+      properties:
+        address: { type: string, description: The address as written on the latest message }
+        messages: { type: integer }
+        sent: { type: integer }
+        pending: { type: integer }
+        held: { type: integer }
+        soft_fail: { type: integer }
+        hard_fail: { type: integer }
+        bounced: { type: integer }
+        opens: { type: integer, description: Open-tracking pixel loads }
+        clicks: { type: integer, description: Tracked link clicks }
+        first_message_at: { type: string, format: date-time }
+        last_message_at: { type: string, format: date-time }
+        latest_status: { type: string, enum: [Pending, Sent, SoftFail, HardFail, Held, Bounced] }
+        latest_message_id: { type: integer }
+    RecipientWindow:
+      type: object
+      properties:
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
     Pagination:
       type: object
       properties:

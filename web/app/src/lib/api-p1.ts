@@ -7,7 +7,13 @@
 // small presentation helpers (relative times, status-pill classes, MIME
 // body extraction for the message-detail tabs).
 
-import { api, type Pagination, type WindowStats } from "@/lib/api"
+import {
+  api,
+  serverAuthHeaders,
+  type Pagination,
+  type ServerAuth,
+  type WindowStats,
+} from "@/lib/api"
 
 // ------------------------------------------------------------- types
 
@@ -38,9 +44,9 @@ export type QueueDepth = { queued: number; domains: { domain: string; queued: nu
 
 // ----------------------------------------------------- server client
 
-/** P1 additions to the per-server messaging API (X-Server-API-Key). */
-export function serverApiP1(key: string) {
-  const h = { "X-Server-API-Key": key }
+/** P1 additions to the per-server messaging API (key or session). */
+export function serverApiP1(auth: ServerAuth) {
+  const h = serverAuthHeaders(auth)
   return {
     /** Tags used in the last 30 days, most used first. */
     tags: () => api.get<{ tags: TagCount[] }>("/api/v2/server/tags", h),
@@ -99,8 +105,11 @@ function bucketCount(days: number): number {
 /** The Sent/Delivered/Bounced series of the last `days` days, computed
  *  from windowed /stats calls (real backend numbers, one call per
  *  bucket — never synthesized). */
-export async function deliveryTimeSeries(key: string, days: number): Promise<DeliveryPoint[]> {
-  const p1 = serverApiP1(key)
+export async function deliveryTimeSeries(
+  auth: ServerAuth,
+  days: number,
+): Promise<DeliveryPoint[]> {
+  const p1 = serverApiP1(auth)
   const buckets = bucketCount(days)
   const step = (days * DAY_MS) / buckets
   const end = Date.now()

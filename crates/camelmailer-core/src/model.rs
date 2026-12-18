@@ -310,14 +310,15 @@ pub struct NodeLeases {
 
 /// The webhook event names Camelmailer can fire (the worker for delivery,
 /// bounce and complaint events, the tracking endpoints for opens and
-/// clicks). The only valid values for [`Webhook::events`]; API validation
-/// and the webhook fan-out both use this list, so it is the single source
-/// of truth.
-pub const WEBHOOK_EVENTS: [&str; 8] = [
+/// clicks, the server API for a cancelled hold). The only valid values for
+/// [`Webhook::events`]; API validation and the webhook fan-out both use this
+/// list, so it is the single source of truth.
+pub const WEBHOOK_EVENTS: [&str; 9] = [
     "MessageSent",
     "MessageDelayed",
     "MessageDeliveryFailed",
     "MessageHeld",
+    "MessageHoldCancelled",
     "MessageBounced",
     "MessageLoaded",
     "MessageLinkClicked",

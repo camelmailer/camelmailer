@@ -41,6 +41,7 @@ import { cn } from "@/lib/utils"
 import {
   adminApi,
   ApiError,
+  messagingAuth,
   serverApi,
   type DmarcReport,
   type DomainHealthCheck,
@@ -364,11 +365,8 @@ export function Dmarc({ org, server }: Scope) {
   // The compliance endpoints live on the per-server API; use the first
   // usable API credential, like the Messaging tab does.
   const apiKey = useMemo(
-    () =>
-      credentials.data?.credentials.find(
-        (credential) => credential.type === "API" && !credential.hold,
-      )?.key ?? null,
-    [credentials.data],
+    () => messagingAuth(credentials.data?.credentials, org, server),
+    [credentials.data, org, server],
   )
   const sapi = useMemo(() => (apiKey ? serverApi(apiKey) : null), [apiKey])
   const reports = useQuery({

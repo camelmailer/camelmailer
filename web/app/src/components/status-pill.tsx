@@ -48,8 +48,10 @@ const STATUS_TONES: Record<string, PillTone> = {
   softfail: "amber",
   delayed: "amber",
   nokey: "amber",
-  // gray — nothing happened yet
+  // gray: nothing happened yet, or nothing will (a cancelled hold)
   queued: "gray",
+  cancelled: "gray",
+  holdcancelled: "gray",
   pending: "gray",
   unverified: "gray",
   unchecked: "gray",
@@ -112,6 +114,8 @@ export function messageStatus(message: Pick<Message, "status" | "held">): string
       return "hard fail"
     case "Bounced":
       return "bounced"
+    case "HoldCancelled":
+      return "cancelled"
     case "Pending":
     case null:
     case undefined:

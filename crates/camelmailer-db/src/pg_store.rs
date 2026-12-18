@@ -11,14 +11,14 @@ use crate::webhook_payload::{
 use async_trait::async_trait;
 use camelmailer_core::{
     auth, store, token, ActivityEvent, AdminApiKey, AdminStore, Campaign, CampaignStats,
-    CampaignUpdate, Credential, CredentialType, DeliveryRecord, Domain, DomainOwner, Id,
-    IdempotencyLookup, IdempotencyRequest, IpAddress, IpPool, MessageFilter, MessageRecord,
-    MessageScope, MessageSink, NewCampaign, NewCredential, NewIpAddress, NewOrganization, NewRoute,
-    NewSenderAddress, NewServer, NewSuppression, NewUser, NewWebhook, Organization, OutboundRetry,
-    QueueMessagesOutcome, QueuedMessage, ResolvedRoute, Route, RouteMode, SendOperationItem,
-    SendOperationResult, SendPlanItem, SenderAddress, Server, ServerMode, Store, StoreError,
-    StoreSendOutcome, StoredSendResult, Subscription, Suppression, TrackDomain, User, Webhook,
-    RETRYABLE_OUTBOUND_STATUSES,
+    CampaignUpdate, Credential, CredentialType, DeliveryRecord, Domain, DomainOwner, HeldDeletion,
+    HoldCancellation, Id, IdempotencyLookup, IdempotencyRequest, IpAddress, IpPool, MessageFilter,
+    MessageRecord, MessageScope, MessageSink, NewCampaign, NewCredential, NewIpAddress,
+    NewOrganization, NewRoute, NewSenderAddress, NewServer, NewSuppression, NewUser, NewWebhook,
+    Organization, OutboundRelease, OutboundRetry, QueueMessagesOutcome, QueuedMessage,
+    ResolvedRoute, Route, RouteMode, SendOperationItem, SendOperationResult, SendPlanItem,
+    SenderAddress, Server, ServerMode, Store, StoreError, StoreSendOutcome, StoredSendResult,
+    Subscription, Suppression, TrackDomain, User, Webhook, RETRYABLE_OUTBOUND_STATUSES,
 };
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, QueryBuilder, Row, Transaction};
@@ -454,6 +454,35 @@ fn ip_address_from_row(row: &PgRow) -> IpAddress {
 
 /// Establish the tenant context on a transaction (`SET LOCAL`), scoping all
 /// RLS-protected tables (messages, suppressions) to one mail server.
+/// Put a stored outgoing message into the delivery queue with a fresh
+/// attempt count, as transactional or bulk mail and with the IP pool it
+/// would have been sent from. `manual` marks a release by a person.
+async fn enqueue_stored_outbound(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    server_id: Id,
+    message_id: i64,
+    manual: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO queued_messages (message_id, server_id, domain, bulk, source_pool_id, manual)
+         SELECT m.id, $2, coalesce(split_part(m.rcpt_to, '@', 2), ''), coalesce(
+             (SELECT stream_type = 'broadcast' FROM message_streams WHERE id = m.stream_id),
+             false),
+             COALESCE(
+                 (SELECT ip_pool_id FROM message_streams
+                  WHERE id = m.stream_id AND server_id = $2),
+                 (SELECT ip_pool_id FROM servers WHERE id = $2)),
+             $3
+         FROM messages m WHERE m.id = $1",
+    )
+    .bind(message_id)
+    .bind(server_id as i64)
+    .bind(manual)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn set_tenant_context(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     server_id: Id,
@@ -2406,6 +2435,17 @@ impl camelmailer_core::ServerStore for PgStore {
             .filter(|m| m.bounce || m.status == "Bounced"))
     }
 
+    async fn recipients(
+        &self,
+        server_id: Id,
+        filter: &camelmailer_core::RecipientFilter,
+    ) -> Result<camelmailer_core::RecipientPage, StoreError> {
+        PgMessageSink::new(self.clone())
+            .recipients(server_id, filter)
+            .await
+            .map_err(|e| StoreError::Other(e.to_string()))
+    }
+
     async fn list_streams(
         &self,
         server_id: Id,
@@ -2636,6 +2676,65 @@ impl camelmailer_core::ServerStore for PgStore {
             .requeue_outbound(server_id, message_id)
             .await
             .map_err(|e| StoreError::Other(e.to_string()))
+    }
+
+    async fn release_held_message(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<OutboundRelease, StoreError> {
+        PgMessageSink::new(self.clone())
+            .release_held(server_id, message_id)
+            .await
+            .map_err(|e| StoreError::Other(e.to_string()))
+    }
+
+    async fn delete_held_message(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<HeldDeletion, StoreError> {
+        PgMessageSink::new(self.clone())
+            .delete_held(server_id, message_id)
+            .await
+            .map_err(|e| StoreError::Other(e.to_string()))
+    }
+
+    async fn cancel_held_message(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<HoldCancellation, StoreError> {
+        PgMessageSink::new(self.clone())
+            .cancel_held(server_id, message_id)
+            .await
+            .map_err(|e| StoreError::Other(e.to_string()))
+    }
+
+    async fn outgoing_message_ids(
+        &self,
+        server_id: Id,
+        status: &str,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<i64>, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(Self::sqlx_error)?;
+        set_tenant_context(&mut tx, server_id)
+            .await
+            .map_err(Self::sqlx_error)?;
+        let ids = sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM messages
+             WHERE scope = 'outgoing' AND status = $1 AND id > $2
+             ORDER BY id LIMIT $3",
+        )
+        .bind(status)
+        .bind(after_id)
+        .bind(limit.max(0))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(Self::sqlx_error)?;
+        tx.commit().await.map_err(Self::sqlx_error)?;
+        Ok(ids)
     }
 
     async fn list_templates(
@@ -5457,6 +5556,21 @@ impl PgMessageSink {
         if let Some(campaign_id) = filter.campaign_id {
             qb.push(" AND campaign_id = ").push_bind(campaign_id as i64);
         }
+        if let Some(rcpt_to) = &filter.rcpt_to {
+            // The stored lower-case column (migration 0058) compared with a
+            // lower-cased bind: `=` on text is leakproof, so the per-server
+            // address index qualifies under RLS. The bind is lower-cased in
+            // SQL so the folding matches the generated column exactly.
+            qb.push(" AND rcpt_to_lower = lower(")
+                .push_bind(rcpt_to.clone())
+                .push("::text)");
+        }
+        if let Some(from) = filter.from {
+            qb.push(" AND created_at >= ").push_bind(from);
+        }
+        if let Some(to) = filter.to {
+            qb.push(" AND created_at <= ").push_bind(to);
+        }
         if let Some(query) = &filter.query {
             let like = format!("%{query}%");
             qb.push(" AND (subject ILIKE ")
@@ -5591,21 +5705,7 @@ impl PgMessageSink {
             .fetch_one(&mut *tx)
             .await?;
         if !in_queue {
-            sqlx::query(
-                "INSERT INTO queued_messages (message_id, server_id, domain, bulk, source_pool_id)
-                 SELECT m.id, $2, coalesce(split_part(m.rcpt_to, '@', 2), ''), coalesce(
-                     (SELECT stream_type = 'broadcast' FROM message_streams WHERE id = m.stream_id),
-                     false),
-                     COALESCE(
-                         (SELECT ip_pool_id FROM message_streams
-                          WHERE id = m.stream_id AND server_id = $2),
-                         (SELECT ip_pool_id FROM servers WHERE id = $2))
-                 FROM messages m WHERE m.id = $1",
-            )
-            .bind(message_id)
-            .bind(server_id as i64)
-            .execute(&mut *tx)
-            .await?;
+            enqueue_stored_outbound(&mut tx, server_id, message_id, false).await?;
         }
 
         let row = sqlx::query(
@@ -5619,6 +5719,173 @@ impl PgMessageSink {
         Ok(OutboundRetry::Requeued(Box::new(message_record_from_row(
             &row,
         ))))
+    }
+
+    /// Release a held outgoing message (the dashboard's "Release"). In one
+    /// tenant transaction, with the message row locked: the message goes
+    /// back into the queue with a fresh attempt count and the queue row's
+    /// `manual` flag set, so the worker skips the checks that held it.
+    /// Messages that are not held, incoming messages and messages whose
+    /// content retention removed are refused.
+    pub async fn release_held(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<OutboundRelease, sqlx::Error> {
+        let mut tx = self.store.pool.begin().await?;
+        set_tenant_context(&mut tx, server_id).await?;
+        let row = sqlx::query(
+            "SELECT scope, status, content_purged_at IS NOT NULL AS purged FROM messages
+             WHERE id = $1 FOR UPDATE",
+        )
+        .bind(message_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(OutboundRelease::NotFound);
+        };
+        if row.get::<String, _>("scope") != "outgoing" {
+            tx.commit().await?;
+            return Ok(OutboundRelease::Incoming);
+        }
+        let status: String = row.get("status");
+        if status != "Held" {
+            tx.commit().await?;
+            return Ok(OutboundRelease::NotHeld { status });
+        }
+        if row.get::<bool, _>("purged") {
+            tx.commit().await?;
+            return Ok(OutboundRelease::ContentPurged);
+        }
+        // A hold completes the queue row, so normally there is none. One left
+        // over (a hold recorded by an older worker) is reused.
+        let updated = sqlx::query(
+            "UPDATE queued_messages SET manual = TRUE, retry_after = NULL, attempts = 0
+             WHERE message_id = $1 AND server_id = $2",
+        )
+        .bind(message_id)
+        .bind(server_id as i64)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if updated == 0 {
+            enqueue_stored_outbound(&mut tx, server_id, message_id, true).await?;
+        }
+        let row = sqlx::query(
+            "UPDATE messages SET status = 'Pending', held = FALSE
+             WHERE id = $1 RETURNING *",
+        )
+        .bind(message_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(OutboundRelease::Released(Box::new(
+            message_record_from_row(&row),
+        )))
+    }
+
+    /// Cancel the hold on a held outgoing message (Postal's `cancel_hold`).
+    /// In one tenant transaction, with the message row locked: the message
+    /// becomes `HoldCancelled`, a `HoldCancelled` delivery entry records it,
+    /// a queue row left over from an older worker is removed, and every
+    /// webhook subscribed to `MessageHoldCancelled` gets a request. The
+    /// message and its content stay until data retention removes them.
+    pub async fn cancel_held(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<HoldCancellation, sqlx::Error> {
+        let mut tx = self.store.pool.begin().await?;
+        set_tenant_context(&mut tx, server_id).await?;
+        let row = sqlx::query("SELECT scope, status FROM messages WHERE id = $1 FOR UPDATE")
+            .bind(message_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(HoldCancellation::NotFound);
+        };
+        if row.get::<String, _>("scope") != "outgoing" {
+            tx.commit().await?;
+            return Ok(HoldCancellation::Incoming);
+        }
+        let status: String = row.get("status");
+        if status != "Held" {
+            tx.commit().await?;
+            return Ok(HoldCancellation::NotHeld { status });
+        }
+        sqlx::query("DELETE FROM queued_messages WHERE message_id = $1 AND server_id = $2")
+            .bind(message_id)
+            .bind(server_id as i64)
+            .execute(&mut *tx)
+            .await?;
+        let row = sqlx::query(
+            "UPDATE messages SET status = $2, held = FALSE, last_delivery_attempt = now()
+             WHERE id = $1 RETURNING *",
+        )
+        .bind(message_id)
+        .bind(camelmailer_core::HOLD_CANCELLED_STATUS)
+        .fetch_one(&mut *tx)
+        .await?;
+        let record = message_record_from_row(&row);
+        sqlx::query(
+            "INSERT INTO deliveries (server_id, message_id, status, details, output, sent_with_ssl)
+             VALUES ($1, $2, $3, $4, '', FALSE)",
+        )
+        .bind(server_id as i64)
+        .bind(message_id)
+        .bind(camelmailer_core::HOLD_CANCELLED_STATUS)
+        .bind(camelmailer_core::HOLD_CANCELLED_DETAILS)
+        .execute(&mut *tx)
+        .await?;
+        // The same payload shape as the worker's delivery events.
+        let payload = serde_json::json!({
+            "message": {
+                "id": record.id,
+                "token": record.token,
+                "rcpt_to": record.rcpt_to,
+                "mail_from": record.mail_from,
+                "scope": record.scope,
+                "bounce": record.bounce,
+            },
+            "details": camelmailer_core::HOLD_CANCELLED_DETAILS,
+        });
+        enqueue_webhook_requests(&mut tx, server_id, "MessageHoldCancelled", &payload).await?;
+        tx.commit().await?;
+        Ok(HoldCancellation::Cancelled(Box::new(record)))
+    }
+
+    /// Delete a held outgoing message with everything recorded for it, the
+    /// same set of rows data retention removes. Only `Held` outgoing
+    /// messages; the message row is locked while it is checked.
+    pub async fn delete_held(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<HeldDeletion, sqlx::Error> {
+        let mut tx = self.store.pool.begin().await?;
+        set_tenant_context(&mut tx, server_id).await?;
+        let row = sqlx::query("SELECT scope, status FROM messages WHERE id = $1 FOR UPDATE")
+            .bind(message_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(HeldDeletion::NotFound);
+        };
+        if row.get::<String, _>("scope") != "outgoing" {
+            tx.commit().await?;
+            return Ok(HeldDeletion::Incoming);
+        }
+        let status: String = row.get("status");
+        if status != "Held" {
+            tx.commit().await?;
+            return Ok(HeldDeletion::NotHeld { status });
+        }
+        crate::retention::delete_message_rows(&mut tx, server_id, &[message_id]).await?;
+        tx.commit().await?;
+        Ok(HeldDeletion::Deleted)
     }
 
     /// Delivery attempts (with timestamps) for a message, tenant-scoped.
@@ -5765,6 +6032,156 @@ impl PgMessageSink {
             bounces_soft: counts.get("bounces_soft"),
             bounces_undetermined: counts.get("bounces_undetermined"),
         })
+    }
+
+    /// The distinct outgoing recipients over a window, one page plus the
+    /// totals of the whole filtered set, in a single statement inside the
+    /// tenant transaction (RLS scopes every table it reads).
+    ///
+    /// `m` is the window's outgoing messages (an index range scan on
+    /// `(server_id, created_at)`, or on `(server_id, rcpt_to_lower,
+    /// created_at)` for one address), `r` groups them by lower-cased
+    /// address, `f` applies the latest-status filter and numbers the rows in
+    /// sort order, and `page` keeps one page. `pm` looks up the window's
+    /// messages of just the page's addresses through the address index, and
+    /// opens and clicks are counted over those as two set-based aggregates.
+    /// The totals row is left-joined to the page so an empty page still
+    /// reports them. The ORDER BY comes from [`RecipientSort`], never from a
+    /// caller.
+    ///
+    /// Addresses are read from the stored `rcpt_to_lower` column (migration
+    /// 0058). An expression index on `lower(rcpt_to)` never qualifies under
+    /// the RLS policy because `lower()` is not leakproof; `=` on a plain text
+    /// column is, so address lookups use the per-server address index. The
+    /// address condition is only written into the statement when an address
+    /// is given: a `($4 IS NULL OR ...)` form would stop a cached generic
+    /// plan from using the index.
+    ///
+    /// [`RecipientSort`]: camelmailer_core::RecipientSort
+    pub async fn recipients(
+        &self,
+        server_id: Id,
+        filter: &camelmailer_core::RecipientFilter,
+    ) -> Result<camelmailer_core::RecipientPage, sqlx::Error> {
+        let order = match filter.sort {
+            camelmailer_core::RecipientSort::LastActivity => "last_message_at DESC",
+            camelmailer_core::RecipientSort::Messages => "messages DESC",
+        };
+        let address_condition = if filter.address.is_some() {
+            "AND rcpt_to_lower = lower($4::text)"
+        } else {
+            "AND $4::text IS NULL"
+        };
+        let sql = format!(
+            "WITH m AS (
+                 SELECT id, rcpt_to_lower AS addr, rcpt_to, status, created_at
+                 FROM messages
+                 WHERE scope = 'outgoing'
+                   AND created_at >= $1 AND created_at <= $2
+                   AND ($3::text IS NULL OR strpos(rcpt_to_lower, lower($3::text)) > 0)
+                   {address_condition}
+             ),
+             r AS (
+                 SELECT addr,
+                     count(*) AS messages,
+                     count(*) FILTER (WHERE status = 'Sent') AS sent,
+                     count(*) FILTER (WHERE status = 'Pending') AS pending,
+                     count(*) FILTER (WHERE status = 'Held') AS held,
+                     count(*) FILTER (WHERE status = 'SoftFail') AS soft_fail,
+                     count(*) FILTER (WHERE status = 'HardFail') AS hard_fail,
+                     count(*) FILTER (WHERE status = 'Bounced') AS bounced,
+                     min(created_at) AS first_message_at,
+                     max(created_at) AS last_message_at,
+                     (array_agg(status ORDER BY created_at DESC, id DESC))[1] AS latest_status,
+                     (array_agg(id ORDER BY created_at DESC, id DESC))[1] AS latest_message_id,
+                     (array_agg(rcpt_to ORDER BY created_at DESC, id DESC))[1] AS address
+                 FROM m
+                 GROUP BY addr
+             ),
+             f AS (
+                 SELECT r.*, row_number() OVER (ORDER BY {order}, addr) AS rn
+                 FROM r
+                 WHERE ($5::text IS NULL OR latest_status = $5)
+             ),
+             totals AS (
+                 SELECT count(*) AS total, COALESCE(sum(messages), 0)::bigint AS total_messages
+                 FROM f
+             ),
+             page AS (
+                 SELECT * FROM f WHERE rn > $6 AND rn <= $6 + $7
+             ),
+             pm AS (
+                 SELECT p.addr, x.id
+                 FROM page p
+                 JOIN messages x ON x.rcpt_to_lower = p.addr
+                 WHERE x.scope = 'outgoing'
+                   AND x.created_at >= $1 AND x.created_at <= $2
+             ),
+             opens AS (
+                 SELECT pm.addr, count(*) AS n
+                 FROM loads l JOIN pm ON pm.id = l.message_id
+                 GROUP BY pm.addr
+             ),
+             clicks AS (
+                 SELECT pm.addr, count(*) AS n
+                 FROM link_clicks lc
+                 JOIN links li ON li.id = lc.link_id
+                 JOIN pm ON pm.id = li.message_id
+                 GROUP BY pm.addr
+             )
+             SELECT t.total, t.total_messages, p.address, p.messages, p.sent, p.pending,
+                    p.held, p.soft_fail, p.hard_fail, p.bounced, p.first_message_at,
+                    p.last_message_at, p.latest_status, p.latest_message_id,
+                    COALESCE(o.n, 0) AS opens, COALESCE(c.n, 0) AS clicks
+             FROM totals t
+             LEFT JOIN page p ON TRUE
+             LEFT JOIN opens o ON o.addr = p.addr
+             LEFT JOIN clicks c ON c.addr = p.addr
+             ORDER BY p.rn"
+        );
+        // Both are lower-cased in SQL, by the same `lower()` that fills
+        // `rcpt_to_lower`, so the folding always matches the stored column.
+        let query = filter.query.as_deref();
+        let address = filter.address.as_deref();
+        let mut tx = self.store.pool.begin().await?;
+        set_tenant_context(&mut tx, server_id).await?;
+        let rows = sqlx::query(&sql)
+            .bind(filter.from)
+            .bind(filter.to)
+            .bind(query)
+            .bind(address)
+            .bind(filter.status.as_deref())
+            .bind(filter.offset as i64)
+            .bind(filter.limit as i64)
+            .fetch_all(&mut *tx)
+            .await?;
+        tx.commit().await?;
+
+        let mut page = camelmailer_core::RecipientPage::default();
+        for row in &rows {
+            page.total = row.get("total");
+            page.total_messages = row.get("total_messages");
+            let Some(address) = row.get::<Option<String>, _>("address") else {
+                continue;
+            };
+            page.recipients.push(camelmailer_core::RecipientSummary {
+                address,
+                messages: row.get("messages"),
+                sent: row.get("sent"),
+                pending: row.get("pending"),
+                held: row.get("held"),
+                soft_fail: row.get("soft_fail"),
+                hard_fail: row.get("hard_fail"),
+                bounced: row.get("bounced"),
+                opens: row.get("opens"),
+                clicks: row.get("clicks"),
+                first_message_at: row.get("first_message_at"),
+                last_message_at: row.get("last_message_at"),
+                latest_status: row.get("latest_status"),
+                latest_message_id: row.get("latest_message_id"),
+            });
+        }
+        Ok(page)
     }
 
     /// Traffic counters over three nested windows plus the first and last

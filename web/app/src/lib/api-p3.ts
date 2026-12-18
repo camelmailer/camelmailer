@@ -164,6 +164,11 @@ export const WEBHOOK_EVENT_META: Record<
     label: "Held",
     description: "The message was held for manual review before sending.",
   },
+  MessageHoldCancelled: {
+    tone: "gray",
+    label: "Hold cancelled",
+    description: "The hold on a message was cancelled; it will not be sent.",
+  },
   MessageBounced: {
     tone: "red",
     label: "Bounced",
@@ -191,6 +196,7 @@ const SAMPLE_DETAILS: Record<string, string> = {
   MessageDelayed: "421 4.7.0 try again later (attempt 2 of 18)",
   MessageDeliveryFailed: "550 5.1.1 recipient address rejected: user unknown",
   MessageHeld: "Message held for manual review (spam score above threshold)",
+  MessageHoldCancelled: "The hold on this message has been removed without action.",
 }
 
 function webhookMessageSample(
@@ -279,6 +285,8 @@ export function webhookSamplePayload(event: string): string {
             mail_from: "sender@yourdomain.com",
             scope: "outgoing",
             bounce: false,
+            message_id: "original@example.com",
+            tag: null,
           },
           details: SAMPLE_DETAILS[event] ?? "Test delivery",
         })

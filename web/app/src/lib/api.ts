@@ -4,8 +4,11 @@
 // client unwraps `data` and throws `ApiError` (carrying the backend error
 // `code`, e.g. InvalidCredentials / TOTPRequired / Forbidden) otherwise.
 //
-// Auth: user sessions send `Authorization: Bearer <token>`; the messaging
-// endpoints of a mail server send `X-Server-API-Key` instead.
+// Auth: user sessions send `Authorization: Bearer <token>`. The messaging
+// endpoints of a mail server take either an `X-Server-API-Key` or the user
+// session plus `X-CamelMailer-Server: {org}/{server}` (see `ServerAuth`).
+
+import type { BulkMessagesRequest, BulkMessagesResponse } from "@/lib/message-bulk"
 
 const BASE_URL: string = process.env.NEXT_PUBLIC_API_URL ?? ""
 
@@ -360,7 +363,8 @@ export type Credential = {
   uuid: string
   type: "SMTP" | "API" | "SMTP-IP"
   name: string
-  key: string
+  /// The secret. `null` for a viewer: viewers do not see API or SMTP keys.
+  key: string | null
   hold: boolean
 }
 
@@ -393,6 +397,7 @@ export const WEBHOOK_EVENTS = [
   "MessageDelayed",
   "MessageDeliveryFailed",
   "MessageHeld",
+  "MessageHoldCancelled",
   "MessageBounced",
   "MessageLoaded",
   "MessageLinkClicked",
@@ -569,6 +574,33 @@ export type PasskeyCredential = {
 }
 
 export type Pagination = { page: number; per_page: number; total: number; total_pages: number }
+
+/// One outgoing recipient over a time window (`GET /api/v2/server/recipients`).
+export type Recipient = {
+  address: string
+  messages: number
+  sent: number
+  pending: number
+  held: number
+  soft_fail: number
+  hard_fail: number
+  bounced: number
+  opens: number
+  clicks: number
+  first_message_at: string
+  last_message_at: string
+  latest_status: string
+  latest_message_id: number
+}
+
+export type RecipientWindow = { from: string; to: string }
+
+export type RecipientList = {
+  recipients: Recipient[]
+  window: RecipientWindow
+  totals: { recipients: number; messages: number }
+  pagination: Pagination
+}
 
 // DMARC monitoring
 export type HealthStatus = "ok" | "warning" | "missing"
@@ -1315,10 +1347,38 @@ export const adminApi = {
 
 // ---------------------------------------------- server (messaging) API
 
-/// The per-server messaging API authenticates with an API credential of
-/// the server (`X-Server-API-Key`), not with the user session.
-export function serverApi(key: string) {
-  const h = { "X-Server-API-Key": key }
+/// How the dashboard reaches a server's messaging API: an API key of the
+/// server, or the user's session for `{ org, server }`. Session access
+/// follows the organization roles on the server side, so a viewer reads
+/// but does not change anything.
+export type ServerAuth = string | { org: string; server: string }
+
+/// The request headers for `auth`. A session sends no key; `request` adds
+/// the bearer token whenever no `X-Server-API-Key` is set.
+export function serverAuthHeaders(auth: ServerAuth): Record<string, string> {
+  return typeof auth === "string"
+    ? { "X-Server-API-Key": auth }
+    : { "X-CamelMailer-Server": `${auth.org}/${auth.server}` }
+}
+
+/// The messaging access for a server, from its credentials: the key of the
+/// first active API credential when the caller may see it, the session
+/// otherwise (viewers get no keys). `null` when the server has no active
+/// API credential at all, which the views answer with a "create one" hint.
+export function messagingAuth(
+  credentials: Credential[] | undefined,
+  org: string,
+  server: string,
+): ServerAuth | null {
+  const credential = credentials?.find((c) => c.type === "API" && !c.hold)
+  if (!credential) return null
+  return credential.key ?? { org, server }
+}
+
+/// The per-server messaging API, bound to an API key or to the session
+/// (see `ServerAuth`).
+export function serverApi(auth: ServerAuth) {
+  const h = serverAuthHeaders(auth)
   return {
     send: (fields: {
       from: string
@@ -1355,6 +1415,14 @@ export function serverApi(key: string) {
         h,
       ),
     message: (id: number) => api.get<{ message: Message }>(`/api/v2/server/messages/${id}`, h),
+    // Distinct outgoing recipients over a time window, paged by the server.
+    recipients: (params = "") =>
+      api.get<RecipientList>(`/api/v2/server/recipients${params}`, h),
+    recipient: (address: string, params = "") =>
+      api.get<{ recipient: Recipient; window: RecipientWindow }>(
+        `/api/v2/server/recipients/${encodeURIComponent(address)}${params}`,
+        h,
+      ),
     deliveries: (id: number) =>
       api.get<{ deliveries: Delivery[] }>(`/api/v2/server/messages/${id}/deliveries`, h),
     raw: (id: number) => api.get<{ raw: string }>(`/api/v2/server/messages/${id}/raw`, h),
@@ -1365,6 +1433,29 @@ export function serverApi(key: string) {
     // Send an outgoing message again now (Pending / SoftFail / HardFail).
     retry: (id: number) =>
       api.post<{ message: Message; requeued: boolean }>(`/api/v2/server/messages/${id}/retry`, {}, h),
+    // Send a held outgoing message after all; the check that held it is
+    // skipped for this release.
+    release: (id: number) =>
+      api.post<{ message: Message; released: boolean }>(
+        `/api/v2/server/messages/${id}/release`,
+        {},
+        h,
+      ),
+    // Cancel the hold: the message stays in the history as HoldCancelled
+    // and is never sent.
+    cancelHold: (id: number) =>
+      api.post<{ message: Message; hold_cancelled: boolean }>(
+        `/api/v2/server/messages/${id}/cancel`,
+        {},
+        h,
+      ),
+    // Delete a held outgoing message with everything recorded for it.
+    deleteHeld: (id: number) =>
+      api.delete<{ id: number; deleted: boolean }>(`/api/v2/server/messages/${id}`, h),
+    // Retry, release, cancel or delete many messages, by ids or by status
+    // filter.
+    bulk: (body: BulkMessagesRequest) =>
+      api.post<BulkMessagesResponse>("/api/v2/server/messages/bulk", body, h),
     // inbound queue management — the endpoint returns the rows under the
     // "inbound" key (not "messages"), matching the server API contract.
     inbound: (params = "") =>

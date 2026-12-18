@@ -15,7 +15,154 @@ integration tests) is green.
 
 ## [Unreleased]
 
+### Security
+
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659), and `serde`,
+  `serde_core`, `serde_derive` and `pin-project-lite` off yanked releases.
+  RUSTSEC-2026-0620 (`curve25519-dalek`, AVX-512 backend) is accepted in
+  `deny.toml`: in the 4.1 line that backend is compiled only on nightly, and
+  Camelmailer builds on the pinned stable toolchain.
+- `jsonwebtoken` 12 for OIDC ID token checks. It brings `ed25519-dalek` 3 with
+  `curve25519-dalek` 5.1, which clears RUSTSEC-2026-0620, so `deny.toml` no
+  longer ignores it. JWT signatures are now checked with `rsa` 0.10, which
+  fixes the Marvin timing issue (RUSTSEC-2023-0071) on that path. The
+  ignore entry for RUSTSEC-2023-0071 stays because DKIM, webhook and SAML
+  signing still use `rsa` 0.9. jsonwebtoken 12 also rejects tokens with
+  unknown critical header extensions and `sub`, `iss` or `aud` claims of the
+  wrong JSON type.
+## [0.17.0] - 2026-12-18
+
+### Changed
+
+- **Behaviour change: Development-mode servers hold outgoing mail (Postal compatibility).** A
+  server's `Development` mode (shown as "Sandbox" in the dashboard) was
+  stored but never acted on, so its mail was delivered like a Live
+  server's. As in Postal, the worker now holds every outgoing message of a
+  Development server instead of sending it: the message gets a `Held`
+  delivery with the details "Server is in development mode.", its status
+  becomes `Held`, the queue row completes and the `MessageHeld` webhook
+  fires. The check runs after the suppression list, before tracking, DKIM
+  signing, IP-pool selection and warm-up, so held mail takes no warm-up
+  allowance. A retryable message (Pending, SoftFail or HardFail) retried
+  with `POST /api/v2/server/messages/{id}/retry` on a Development server is
+  held, where Postal would send it. A held message released by hand
+  (`POST /api/v2/server/messages/{id}/release`) is sent, as in Postal.
+  Switching a server to `Live` affects messages submitted or still queued
+  after the switch; mail already held can be released. Unlike Postal, incoming
+  mail is not held. If the server cannot be read the message is retried
+  later rather than sent.
+
+  **Behaviour change:** Development servers, including the "development"
+  server that `auth.bootstrap_workspace` creates for new accounts, stop
+  delivering after this upgrade.
+
+- **The topology shows live entries by default.** Stale and stopped
+  processes and hosts sit behind the Status filter, with a count of how
+  many there are. Stopped entries are now removed after 24 hours; entries
+  without a heartbeat still go after seven days.
+
+- An empty `CAMELMAILER_NODE_NAME` or `CAMELMAILER_PUBLIC_ADDRESSES` keeps
+  the values of the config file instead of clearing them.
+
+- The SSRF address classification moved from the worker into
+  `camelmailer_core::net`, shared by webhooks, HTTP routes and the track
+  domain check.
+
+- **Recipients endpoint.** `GET /api/v2/server/recipients` lists the
+  distinct outgoing recipients of a server in a time window (default the
+  last 30 days, at most 365), with message counts per outcome, opens,
+  clicks, first and last message and the latest status. It filters by
+  address substring and latest status, sorts by last activity or message
+  count, pages on the server and reports totals for the whole result.
+  `GET /api/v2/server/recipients/{address}` returns the same summary for
+  one address. The count runs as one query inside the tenant's row-level
+  security transaction. See docs/sending.md, "Recipients".
+
+- **`rcpt_to` filter on the message list.** `GET /api/v2/server/messages`
+  (and the bounce and inbound lists) accept `rcpt_to` to match exactly one
+  recipient address, case-insensitively.
+
+- **Recipients in the dashboard read the whole window.** The Recipients
+  page used to group only the last 100 messages in the browser. It now uses
+  the new endpoint with server-side paging, search, a last-status filter and
+  a time range of 24 hours, 7 days, 30 days or 90 days, and its CSV export
+  pages through the full filtered result. The recipient detail shows the
+  counts for the chosen range and pages through the messages to the
+  address in that same range.
+- **Time window on the message lists.** `GET /api/v2/server/messages`,
+  `/bounces` and `/inbound` accept optional `from` and `to` (RFC 3339, as on
+  `/stats` and `/recipients`). A value that does not parse, or a `from`
+  after `to`, answers `422 ValidationError`.
+
+### Changed
+
+- **Recipient lookups use an index.** Migration 0058 adds
+  `messages.rcpt_to_lower`, a stored lower-case copy of `rcpt_to`, indexed
+  per server with the creation time. The exact `rcpt_to` filter and
+  `/recipients/{address}` now read that index instead of scanning the
+  server's messages: on a test database with one million messages, one
+  address over 365 days went from about 1 to 3 seconds to about 1 ms, and
+  the full recipient list over 365 days from about 5 to 8 seconds to about
+  2 seconds.
+
+### Migrations
+
+- **Migration 0058 locks `messages` while it runs.** Adding the stored
+  column rewrites the table once. Reads and writes of messages wait until it
+  has committed: about 60 seconds for one million messages (1.5 GB) on our
+  test machine, roughly 40 seconds per GB of
+  `pg_total_relation_size('messages')`. Run `camelmailer initialize` for
+  this release at a quiet moment. See docs/high-availability.md, "Upgrade
+  notes".
+
+- Dependency updates: `rustls` 0.23.49, `hickory-resolver` 0.26.4, `rcgen`,
+  `roxmltree`, `rand`, `chrono`, `ipnet` and `zip`. rustls 0.23.49 deprecates
+  `ServerConfig::builder()` and `ClientConfig::builder()` and, since 0.23.48,
+  the *ring* provider. TLS configs are now built with
+  `builder_with_provider` and the same protocol versions as before. The
+  *ring* provider stays (aws-lc-rs would need CMake in every build); its
+  deprecation is allowed in one helper per crate.
+
 ### Added
+
+- **Release and delete held mail, and act on messages in bulk.** A held
+  outgoing message (recipient on the suppression list) could not be sent
+  or cleared before. `POST /api/v2/server/messages/{id}/release` puts it
+  back into the queue as a manual release, and the worker skips the checks
+  that hold mail for it, as Postal does. `DELETE /api/v2/server/messages/{id}`
+  deletes a held message with its deliveries, opens, clicks, tracking
+  tokens and share links. `POST /api/v2/server/messages/bulk` retries,
+  releases or deletes up to 500 messages by id, or every message with a
+  given status in pages of 500, and reports each message as done or
+  skipped with a reason. The dashboard's message list gets row selection
+  with Retry, Release and Delete, plus "Retry all soft-failed", "Release
+  all held" and "Delete all held" while filtered by that status; the
+  message page gets Release and Delete next to "Retry now". Migration 0057
+  adds the `manual` flag to `queued_messages`. See `docs/sending.md`.
+- **Cancel a hold, as in Postal.** `POST /api/v2/server/messages/{id}/cancel`
+  settles a held outgoing message without sending it. The message gets the
+  new status `HoldCancelled` and a delivery entry with that status, stays
+  in the history, and fires the new webhook event `MessageHoldCancelled`.
+  It is final: release, delete and retry refuse it afterwards. The bulk
+  endpoint takes `cancel` too. The dashboard shows "Cancel hold" next to
+  Release and Delete, "Cancel all held" while filtered by Held, a
+  "cancelled" pill and a "Hold cancelled" status filter. Migration 0059
+  allows the new status in the `messages` and `deliveries` checks.
+- **Session access to the messaging API.** `/api/v2/server` accepts a user
+  session (`Authorization: Bearer` plus `X-CamelMailer-Server:
+  {org}/{server}`) next to `X-Server-API-Key`. Organization roles apply to
+  it: every role reads, and changing data needs `member` or higher.
+
+### Changed
+
+- **Viewers can no longer change messages.** Before, the dashboard handed
+  every member a server API key, so a viewer could retry, release or delete
+  mail. The credentials list and detail now answer `"key": null` on API
+  and SMTP credentials for a viewer, and the dashboard reaches the
+  messaging API with the viewer's session, where the server answers `403
+  Forbidden` to retry, release, cancel, delete, bulk actions and other
+  writes. The dashboard disables those buttons for viewers with a tooltip.
+  Server API keys keep full access, so integrations are unaffected.
 
 - **Track domains behind a reverse proxy.** Verification of a per-server
   track domain accepts an HTTP check when the domain has no CNAME to the
@@ -41,12 +188,14 @@ integration tests) is green.
   appears in an API response or a log line. Run `camelmailer initialize`
   (the Compose `migrate` service does) after upgrading. See
   docs/configuration.md.
+
 - **DNS checks cover the installation's own host names**:
   `camelmailer.web_hostname` and `camelmailer.smtp_hostname` must resolve.
   Without `cluster.inbound_hostname` the inbound check falls back to
   `camelmailer.smtp_hostname` and says so. The response lists settings a
   complete check still needs (`missing_configuration`), and the DNS checks
   page shows them, instead of leaving groups out without a word.
+
 - **Topology hints for Docker setups.** Each node carries the addresses it
   is known by (configured, else detected) and hints when every address is
   private or the host name is a container id, naming the setting to set
@@ -54,17 +203,46 @@ integration tests) is green.
   `cluster.node_name` / `CAMELMAILER_NODE_NAME`). `docker-compose.yml` and
   `.env.example` pass both variables through.
 
-### Changed
+- **Tags for SMTP submissions.** An authenticated SMTP message's `X-CamelMailer-Tag` header sets
+  its tag (trimmed, at most 255 characters), as `tag` does for an HTTP send, so delivery events and
+  the message list carry it. For Postal compatibility, Postal's `X-Postal-Tag` header is honoured
+  too, so senders moving from Postal keep their tags without changing their mail.
 
-- **The topology shows live entries by default.** Stale and stopped
-  processes and hosts sit behind the Status filter, with a count of how
-  many there are. Stopped entries are now removed after 24 hours; entries
-  without a heartbeat still go after seven days.
-- An empty `CAMELMAILER_NODE_NAME` or `CAMELMAILER_PUBLIC_ADDRESSES` keeps
-  the values of the config file instead of clearing them.
-- The SSRF address classification moved from the worker into
-  `camelmailer_core::net`, shared by webhooks, HTTP routes and the track
-  domain check.
+- **`message_id` and `tag` in the delivery-event webhooks.** `MessageSent`,
+  `MessageDelayed`, `MessageDeliveryFailed` and `MessageHeld` now carry the
+  message's `Message-ID` header (without angle brackets, as the bounce and
+  tracking events already do) and its tag under `payload.message`. A sender
+  that submits over SMTP gets no message id back, so this is the only way to
+  match these events to the message it sent without a lookup per message.
+  Both fields are additive and `null` when absent.
+
+### Fixed
+
+- **No SPF check or `Received-SPF` header on authenticated SMTP submissions
+  (Postal compatibility).** The SMTP server evaluated the envelope sender's
+  SPF policy against the client IP for every message, and stamped the
+  verdict as a `Received-SPF:` header, including mail submitted with an SMTP
+  credential or from an SMTP-IP credential's network. A submitting
+  application usually connects from an address the sender domain's SPF
+  record does not list (a private or container address), so outgoing mail
+  carried a misleading `softfail` or `fail` header that receivers then saw.
+  A transaction whose recipients are all outgoing (relayed under an SMTP or
+  SMTP-IP credential) is now neither checked nor stamped, as in Postal, which
+  never adds `Received-SPF` to submitted mail. Incoming mail is checked and
+  stamped as before, including a transaction that mixes an incoming (route
+  or return-path) recipient with outgoing ones. The verdict now also belongs
+  to one transaction: it used to stay on the connection, so a submission
+  after an incoming message on the same connection carried that message's
+  `Received-SPF`, and a second incoming message reused the first one's
+  verdict. The verdict was informational only, so nothing else changes.
+
+### Security
+
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659), and `serde`,
+  `serde_core`, `serde_derive` and `pin-project-lite` off yanked releases.
+  RUSTSEC-2026-0620 (`curve25519-dalek`, AVX-512 backend) is accepted in
+  `deny.toml`: in the 4.1 line that backend is compiled only on nightly, and
+  Camelmailer builds on the pinned stable toolchain.
 
 ## [0.16.0] - 2026-11-15
 

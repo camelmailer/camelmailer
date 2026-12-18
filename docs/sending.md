@@ -329,6 +329,12 @@ with different content or recipients receives `554`. Camelmailer removes this
 operational header before storing and delivering the message. It is not
 accepted on unauthenticated inbound mail.
 
+**Tags.** An authenticated SMTP message can carry its tag in an
+`X-CamelMailer-Tag` header, or in Postal's `X-Postal-Tag`, which is read too
+so Postal senders keep their tags. The value is trimmed and kept up to 255
+characters; it fills the same `tag` an HTTP send's payload sets, shown in the
+message list and in webhook payloads. The header stays in the message.
+
 **Managing credentials in the dashboard.** A server's **Credentials** tab
 lists every credential with its name, type and status. Opening one shows a
 details lightbox rather than a separate page: its status (Active or On
@@ -452,6 +458,137 @@ count. A delivered, bounced or held message answers `409
 MessageNotRetryable`; a message whose content data retention already
 removed answers `409 MessageContentPurged`.
 
+### Held messages
+
+The worker holds an outgoing message instead of sending it when the
+recipient is on the server's suppression list (server-wide, or for the
+message's stream). A held message has status `Held` and stays held until
+someone releases it, cancels the hold or deletes it. Retry does not apply
+to it.
+
+**Release** sends it after all. Use **Release** on the message in the
+dashboard, or:
+
+```bash
+curl -X POST https://camelmailer.example/api/v2/server/messages/42/release \
+  -H "X-Server-API-Key: $KEY"
+```
+
+The message goes back into the queue with a fresh attempt count, marked as
+a manual release. The worker then skips the checks that hold mail for it, so
+it is sent even though the recipient is still suppressed. The suppression
+itself stays: the next message to that address is held again. A message
+that is not held answers `409 MessageNotHeld`, an incoming one `409
+MessageNotOutgoing` (incoming mail has `/inbound/{id}/retry` and
+`/inbound/{id}/bypass`), and one whose content data retention removed `409
+MessageContentPurged`.
+
+**Delete** removes a held message for good, together with its deliveries,
+opens, clicks, tracking tokens, queue entry and share links (the same rows
+data retention removes):
+
+```bash
+curl -X DELETE https://camelmailer.example/api/v2/server/messages/42 \
+  -H "X-Server-API-Key: $KEY"
+```
+
+Only held messages can be deleted this way; any other message answers `409
+MessageNotHeld`. Data retention remains the way older mail is removed.
+
+**Cancel hold** settles a held message without sending it and keeps it in
+the history, as Postal's "Cancel hold" does. Use **Cancel hold** on the
+message in the dashboard, or:
+
+```bash
+curl -X POST https://camelmailer.example/api/v2/server/messages/42/cancel \
+  -H "X-Server-API-Key: $KEY"
+```
+
+The message gets the status `HoldCancelled` and a delivery entry with the
+same status ("The hold on this message has been removed without action.").
+Webhooks subscribed to `MessageHoldCancelled` are called (see
+[webhooks](webhooks.md)). The message counts in the totals but as neither
+delivered, failed nor pending. Cancelling is final: release, delete and
+retry answer `409` for a cancelled message, and it stays until data
+retention removes it, like any other message. A message that is not held
+answers `409 MessageNotHeld`, an incoming one `409 MessageNotOutgoing`.
+Filter the message list by `status=HoldCancelled` to find them.
+
+All of these change a message, so in the dashboard they need the
+**member** role or higher. A viewer sees the buttons disabled, and the
+server refuses the request with `403 Forbidden` (see
+[Who may change messages](#who-may-change-messages)).
+
+### Bulk actions
+
+`POST /api/v2/server/messages/bulk` retries, releases, cancels or deletes
+many outgoing messages in one request. Name the `action` (`retry`,
+`release`, `cancel` or `delete`) and either a list of `ids` (at most 500):
+
+```json
+{ "action": "release", "ids": [41, 42, 43] }
+```
+
+or a `filter` with a `status` the action applies to (`Pending`, `SoftFail`
+or `HardFail` for retry, `Held` for release, cancel and delete):
+
+```json
+{ "action": "retry", "filter": { "status": "SoftFail" } }
+```
+
+A filter request acts on at most `limit` messages (1 to 500, default 500) in
+id order. When more match, the answer has `"more": true` and a
+`next_after_id`; send the same request again with `filter.after_id` set to
+that value to continue. Each message is handled on its own, and the answer
+reports each one:
+
+```json
+{
+  "action": "release",
+  "results": [
+    { "id": 41, "result": "done" },
+    { "id": 42, "result": "skipped", "reason": "MessageNotHeld",
+      "message": "a message with status Sent is not held" }
+  ],
+  "done": 1,
+  "skipped": 1,
+  "more": false,
+  "next_after_id": null
+}
+```
+
+A skipped message carries the error code the single-message endpoint would
+answer (`NotFound`, `MessageNotHeld`, `MessageNotOutgoing`,
+`MessageNotRetryable`, `MessageContentPurged`). A message of another server
+is reported as `NotFound`. A malformed request (unknown action, no ids or
+filter, both, too many ids, a status the action does not apply to) answers
+`422 ValidationError`.
+
+In the dashboard, select messages in the list to retry, release, cancel
+or delete them. While the list is filtered by **Soft fail** or **Held**,
+the toolbar offers **Retry all soft-failed**, **Release all held**,
+**Cancel all held** and **Delete all held**. These act on every such
+message of the server, whatever the other filters show.
+
+### Who may change messages
+
+A server API key has the full server API, as before: that is the contract
+for integrations. The dashboard reaches the same API with the signed-in
+user's session instead (`Authorization: Bearer` plus the header
+`X-CamelMailer-Server: {organization}/{server}`), and then the organization
+roles apply. Every role may read messages, deliveries and statistics.
+Anything that changes data needs **member** or higher: retry, release,
+cancel and delete (single and bulk), sending, and editing templates,
+layouts, streams, subscribers and campaigns. A viewer gets `403 Forbidden`.
+Rendering a template preview changes nothing and stays open to viewers.
+A user who is not a member of the organization gets `404`, as in the admin
+API.
+
+Viewers also no longer see the secret of an API or SMTP credential: the
+credentials list and detail answer `"key": null` for them, so a viewer
+cannot take a server API key and act with it outside these rules. Members
+and above see keys as before.
+
 ### Local development without a worker
 
 In a local stack that runs only the web and SMTP processes, sends succeed
@@ -460,3 +597,66 @@ the queue simply grows. Start the `worker` process to move queued messages
 out the door. The full Docker Compose stack in the
 [Quickstart](quickstart.md) already includes the worker, so messages there
 are delivered (direct-to-MX, or via relays when configured).
+
+## Recipients
+
+`GET /api/v2/server/recipients` lists everyone the server sent to in a time
+window, one row per address. Addresses are grouped case-insensitively, and
+each row shows the address as written on its most recent message.
+
+```bash
+curl -s "$API/api/v2/server/recipients?from=2026-11-01T00:00:00Z&sort=messages&per_page=50" \
+  -H "X-Server-API-Key: $SERVER_KEY"
+```
+
+Each row carries `messages` and the count per outcome (`sent`, `pending`,
+`held`, `soft_fail`, `hard_fail`, `bounced`), the `opens` and `clicks` on
+those messages, `first_message_at`, `last_message_at`, and the
+`latest_status` and `latest_message_id` of the most recent message. The
+response also has the resolved `window` and `totals` for every recipient
+that matches, across all pages.
+
+| Parameter | Meaning |
+|---|---|
+| `from`, `to` | The window on the message creation time. `to` defaults to now, `from` to 30 days before `to`. The window may span at most 365 days. |
+| `query` | Substring of the address, case-insensitive. |
+| `status` | Only recipients whose latest message has this status (`Pending`, `Sent`, `SoftFail`, `HardFail`, `Held`, `Bounced`). |
+| `sort` | `last_activity` (most recent first, the default) or `messages` (most messages first). |
+| `page`, `per_page` | Paging, at most 100 rows per page. |
+
+A reversed window, one longer than 365 days, or an unknown `sort` or
+`status` answers `422 ValidationError`.
+
+`GET /api/v2/server/recipients/{address}` returns the same counts for one
+address (URL-encode it) and answers `404` when nothing went to it in the
+window. To page through that address's messages, filter the message list
+on the exact address:
+
+```bash
+curl -s "$API/api/v2/server/messages?scope=outgoing&rcpt_to=ada%40example.com&page=2" \
+  -H "X-Server-API-Key: $SERVER_KEY"
+```
+
+`rcpt_to` matches the whole address, case-insensitively. `query` stays a
+substring match on the subject and the recipient.
+
+The message list, the bounce list and the inbound list also take `from` and
+`to`, the same RFC 3339 timestamps as above, to narrow the list to messages
+created in that range. Both are optional and inclusive, and neither has a
+default or a maximum span. Pass the window of a recipient summary to list
+exactly the messages it counted:
+
+```bash
+curl -s "$API/api/v2/server/messages?scope=outgoing&rcpt_to=ada%40example.com&from=2026-11-01T00:00:00Z&to=2026-12-01T00:00:00Z" \
+  -H "X-Server-API-Key: $SERVER_KEY"
+```
+
+A value that is not an RFC 3339 timestamp, or a `from` after `to`, answers
+`422 ValidationError`. Encode a `+` in a time zone offset as `%2B`, or use
+`Z`.
+
+The Recipients page in the dashboard reads the same endpoint. It offers the
+last 24 hours, 7 days, 30 days (the default) or 90 days, and its export
+pages through the whole filtered result. The recipient detail lists the
+messages to the address in the chosen range, so the history matches the
+counts above it.

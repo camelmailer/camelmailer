@@ -14,7 +14,7 @@
 
 import { type Role } from "@/lib/api"
 import { serverApiP1 } from "@/lib/api-p1"
-import { type WindowStats } from "@/lib/api"
+import { type ServerAuth, type WindowStats } from "@/lib/api"
 
 // --------------------------------------------------------- statistics
 
@@ -22,11 +22,11 @@ import { type WindowStats } from "@/lib/api"
  *  numbers — one call, includes the bounce breakdown when the server
  *  classified any). */
 export async function statsForRange(
-  key: string,
+  auth: ServerAuth,
   from: Date,
   to: Date,
 ): Promise<WindowStats> {
-  const { stats } = await serverApiP1(key).statsWindow(from, to)
+  const { stats } = await serverApiP1(auth).statsWindow(from, to)
   return stats
 }
 
@@ -217,21 +217,21 @@ export function endpointCatalog(): Record<string, ApiEndpoint> {
       path: "/api/v2/server/messages/:id",
       auth: "server",
     },
-    // ---- recipients (derived from messages) ----
+    // ---- recipients ----
     recipients: {
       id: "recipients",
-      label: "List messages",
-      description: "Recipients are derived from the server's outgoing messages.",
+      label: "List recipients",
+      description: "Everyone the server sent to in a time window, with counts per outcome.",
       method: "GET",
-      path: "/api/v2/server/messages?scope=outgoing&per_page=100",
+      path: "/api/v2/server/recipients?per_page=25",
       auth: "server",
     },
     recipient: {
       id: "recipient",
       label: "List a recipient's messages",
-      description: "The outgoing messages addressed to one recipient.",
+      description: "The outgoing messages addressed to exactly one recipient.",
       method: "GET",
-      path: "/api/v2/server/messages?scope=outgoing&recipient=:email",
+      path: "/api/v2/server/messages?scope=outgoing&rcpt_to=:email",
       auth: "server",
     },
     // ---- streams ----

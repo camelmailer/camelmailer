@@ -106,6 +106,7 @@ fn sample_details(event: &str) -> &'static str {
         "MessageDelayed" => "421 4.7.0 try again later (attempt 2 of 18)",
         "MessageDeliveryFailed" => "550 5.1.1 recipient address rejected: user unknown",
         "MessageHeld" => "Message held for manual review (spam score above threshold)",
+        "MessageHoldCancelled" => camelmailer_core::HOLD_CANCELLED_DETAILS,
         _ => "Test delivery",
     }
 }
@@ -178,6 +179,8 @@ pub fn sample_payload(event: &str, uuid: &str) -> Value {
                 "mail_from": "sender@yourdomain.com",
                 "scope": "outgoing",
                 "bounce": false,
+                "message_id": "original@example.com",
+                "tag": null,
             },
             "details": sample_details(event),
         })
@@ -281,6 +284,11 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("accepted"));
+        assert_eq!(
+            payload["payload"]["message"]["message_id"],
+            "original@example.com"
+        );
+        assert!(payload["payload"]["message"]["tag"].is_null());
     }
 
     #[test]

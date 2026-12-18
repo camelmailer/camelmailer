@@ -39,6 +39,60 @@ pub enum OutboundRetry {
     ContentPurged,
 }
 
+/// What asking to release a held outgoing message did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OutboundRelease {
+    /// Back in the queue as a manual release; the record shows it `Pending`.
+    /// The worker skips the checks that held it.
+    Released(Box<MessageRecord>),
+    /// No message of the server with that id.
+    NotFound,
+    /// An incoming message: those are released with the inbound retry or
+    /// bypass instead.
+    Incoming,
+    /// The message is not held.
+    NotHeld { status: String },
+    /// Retention already removed its content, so there is nothing to send.
+    ContentPurged,
+}
+
+/// What asking to delete a held outgoing message did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HeldDeletion {
+    /// The message and everything recorded for it are gone.
+    Deleted,
+    /// No message of the server with that id.
+    NotFound,
+    /// An incoming message; only held outgoing mail is deleted this way.
+    Incoming,
+    /// The message is not held.
+    NotHeld { status: String },
+}
+
+/// What asking to cancel the hold on an outgoing message did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HoldCancellation {
+    /// The message is now `HoldCancelled`: it stays in the history with a
+    /// `HoldCancelled` delivery entry and is never sent.
+    Cancelled(Box<MessageRecord>),
+    /// No message of the server with that id.
+    NotFound,
+    /// An incoming message; only held outgoing mail is cancelled this way.
+    Incoming,
+    /// The message is not held.
+    NotHeld { status: String },
+}
+
+/// The status of an outgoing message whose hold was cancelled, and of the
+/// delivery entry recorded for it. Final: it is not delivered, not failed
+/// and not pending, and it cannot be released, deleted or retried.
+pub const HOLD_CANCELLED_STATUS: &str = "HoldCancelled";
+
+/// The details of the delivery entry a cancelled hold records (Postal's
+/// wording).
+pub const HOLD_CANCELLED_DETAILS: &str =
+    "The hold on this message has been removed without action.";
+
 /// Filter for listing messages (all fields optional). Pagination is applied
 /// by the handler; this only narrows the result set.
 #[derive(Debug, Clone, Default)]
@@ -49,10 +103,16 @@ pub struct MessageFilter {
     pub tag: Option<String>,
     /// Case-insensitive substring match against subject or recipient.
     pub query: Option<String>,
+    /// Exactly this recipient address, compared case-insensitively.
+    pub rcpt_to: Option<String>,
     /// Restrict to one message stream (resolved id).
     pub stream_id: Option<Id>,
     /// Restrict to messages produced by one broadcast campaign.
     pub campaign_id: Option<Id>,
+    /// Only messages created at or after this instant.
+    pub from: Option<chrono::DateTime<chrono::Utc>>,
+    /// Only messages created at or before this instant.
+    pub to: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Fields for creating a message stream.
@@ -114,9 +174,17 @@ pub struct DeliveryRecord {
 /// The delivery-attempt statuses the `deliveries.status` CHECK constraint
 /// permits. Shared by both store impls so an imported delivery is validated
 /// identically before it ever reaches the database.
-pub const DELIVERY_STATUSES: [&str; 5] = ["Sent", "SoftFail", "HardFail", "Held", "Bounced"];
+pub const DELIVERY_STATUSES: [&str; 6] = [
+    "Sent",
+    "SoftFail",
+    "HardFail",
+    "Held",
+    "Bounced",
+    "HoldCancelled",
+];
 
-/// Is `status` one of the five values the `deliveries.status` CHECK allows?
+/// Is `status` one of the [`DELIVERY_STATUSES`] the `deliveries.status`
+/// CHECK allows?
 pub fn is_valid_delivery_status(status: &str) -> bool {
     DELIVERY_STATUSES.contains(&status)
 }
@@ -192,6 +260,88 @@ pub struct StatsFilter {
     pub to: Option<chrono::DateTime<chrono::Utc>>,
     /// Restrict all counters to messages carrying exactly this tag.
     pub tag: Option<String>,
+}
+
+/// The longest time window one recipients query may cover. The aggregate
+/// reads every outgoing message inside the window, so the window is what
+/// bounds its cost.
+pub const RECIPIENTS_MAX_WINDOW_DAYS: i64 = 365;
+
+/// How a recipients listing is ordered. Both orders are descending, with
+/// the lower-cased address as the final tie-breaker so paging is stable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RecipientSort {
+    /// Most recent message first.
+    #[default]
+    LastActivity,
+    /// Most messages first.
+    Messages,
+}
+
+impl RecipientSort {
+    /// Parse the API's `sort` value (`last_activity` or `messages`).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "last_activity" => Some(Self::LastActivity),
+            "messages" => Some(Self::Messages),
+            _ => None,
+        }
+    }
+}
+
+/// Filter for the distinct outgoing recipients of a server.
+///
+/// Recipients are grouped by their lower-cased address. The time window
+/// (`from` and `to`, inclusive, on `created_at`) is required: the handler
+/// fills in a default and caps it at [`RECIPIENTS_MAX_WINDOW_DAYS`].
+#[derive(Debug, Clone)]
+pub struct RecipientFilter {
+    pub from: chrono::DateTime<chrono::Utc>,
+    pub to: chrono::DateTime<chrono::Utc>,
+    /// Case-insensitive substring of the address.
+    pub query: Option<String>,
+    /// Exactly this address (compared case-insensitively). Used for the
+    /// summary of one recipient.
+    pub address: Option<String>,
+    /// Only recipients whose latest message in the window has this status.
+    pub status: Option<String>,
+    pub sort: RecipientSort,
+    /// Rows to skip and the most rows to return, after filtering + sorting.
+    pub offset: u64,
+    pub limit: u64,
+}
+
+/// One outgoing recipient over a time window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecipientSummary {
+    /// The address as written on the recipient's most recent message.
+    pub address: String,
+    pub messages: i64,
+    pub sent: i64,
+    pub pending: i64,
+    pub held: i64,
+    pub soft_fail: i64,
+    pub hard_fail: i64,
+    pub bounced: i64,
+    /// Open-tracking pixel loads and link clicks on these messages.
+    pub opens: i64,
+    pub clicks: i64,
+    pub first_message_at: chrono::DateTime<chrono::Utc>,
+    pub last_message_at: chrono::DateTime<chrono::Utc>,
+    /// The status of the most recent message (by `created_at`, then id).
+    pub latest_status: String,
+    /// The id of that most recent message.
+    pub latest_message_id: i64,
+}
+
+/// One page of recipients plus the totals of the whole filtered set.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RecipientPage {
+    pub recipients: Vec<RecipientSummary>,
+    /// Distinct recipients matching the filter (all pages).
+    pub total: i64,
+    /// Messages to those recipients inside the window (all pages).
+    pub total_messages: i64,
 }
 
 /// The start instants of three nested windows, narrowest first. What they
@@ -599,6 +749,15 @@ pub trait ServerStore: Send + Sync {
         message_id: i64,
     ) -> Result<Option<MessageRecord>, StoreError>;
 
+    /// The distinct outgoing recipients of the server over the filter's
+    /// window, one page of them plus totals. Tenant-scoped (RLS in Postgres):
+    /// another server's messages never count.
+    async fn recipients(
+        &self,
+        server_id: Id,
+        filter: &RecipientFilter,
+    ) -> Result<RecipientPage, StoreError>;
+
     /// The tags used by the server's messages since `since`, with counts,
     /// most used first (ties by tag name). Tenant-scoped (RLS in Postgres).
     async fn tags(
@@ -737,6 +896,46 @@ pub trait ServerStore: Send + Sync {
         server_id: Id,
         message_id: i64,
     ) -> Result<OutboundRetry, StoreError>;
+
+    /// Release a held outgoing message: it goes back into the queue marked
+    /// as a manual release, so the worker sends it without the checks that
+    /// held it (the suppression list). Only `Held` outgoing messages.
+    async fn release_held_message(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<OutboundRelease, StoreError>;
+
+    /// Delete a held outgoing message with everything recorded for it
+    /// (deliveries, opens, links, clicks, tracking tokens, queue rows, share
+    /// links), as data retention does. Only `Held` outgoing messages.
+    async fn delete_held_message(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<HeldDeletion, StoreError>;
+
+    /// Cancel the hold on a held outgoing message, as Postal's
+    /// `cancel_hold` does: the message becomes `HoldCancelled`, a
+    /// `HoldCancelled` delivery entry records it, and subscribed webhooks
+    /// get `MessageHoldCancelled`. The message stays in the history and is
+    /// never sent. Only `Held` outgoing messages.
+    async fn cancel_held_message(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<HoldCancellation, StoreError>;
+
+    /// Ids of the server's outgoing messages with `status`, above
+    /// `after_id`, ascending, at most `limit`. Feeds the bulk actions that
+    /// work on everything matching a status.
+    async fn outgoing_message_ids(
+        &self,
+        server_id: Id,
+        status: &str,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<i64>, StoreError>;
 
     // templates (config; server-scoped)
     async fn list_templates(&self, server_id: Id) -> Result<Vec<Template>, StoreError>;
@@ -1107,6 +1306,14 @@ impl ServerStore for crate::store::MemoryStore {
             .filter(|m| m.bounce || m.status == "Bounced"))
     }
 
+    async fn recipients(
+        &self,
+        server_id: Id,
+        filter: &RecipientFilter,
+    ) -> Result<RecipientPage, StoreError> {
+        Ok(self.recipients_for(server_id, filter))
+    }
+
     async fn tags(
         &self,
         server_id: Id,
@@ -1310,6 +1517,40 @@ impl ServerStore for crate::store::MemoryStore {
         message_id: i64,
     ) -> Result<OutboundRetry, StoreError> {
         Ok(self.requeue_outbound(server_id, message_id))
+    }
+
+    async fn release_held_message(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<OutboundRelease, StoreError> {
+        Ok(self.release_held(server_id, message_id))
+    }
+
+    async fn delete_held_message(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<HeldDeletion, StoreError> {
+        Ok(self.delete_held(server_id, message_id))
+    }
+
+    async fn cancel_held_message(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<HoldCancellation, StoreError> {
+        Ok(self.cancel_hold(server_id, message_id))
+    }
+
+    async fn outgoing_message_ids(
+        &self,
+        server_id: Id,
+        status: &str,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<i64>, StoreError> {
+        Ok(self.outgoing_ids_with_status(server_id, status, after_id, limit))
     }
 
     async fn list_templates(&self, server_id: Id) -> Result<Vec<Template>, StoreError> {
@@ -1986,6 +2227,154 @@ mod tests {
                 count: 1
             }]
         );
+    }
+
+    fn to(server_id: Id, rcpt_to: &str) -> QueuedMessage {
+        QueuedMessage {
+            rcpt_to: rcpt_to.into(),
+            ..queued(server_id, None)
+        }
+    }
+
+    fn window(days: i64) -> RecipientFilter {
+        RecipientFilter {
+            from: Utc::now() - Duration::days(days),
+            to: Utc::now(),
+            query: None,
+            address: None,
+            status: None,
+            sort: RecipientSort::LastActivity,
+            offset: 0,
+            limit: 100,
+        }
+    }
+
+    #[tokio::test]
+    async fn messages_filter_by_recipient_and_time_window() {
+        let store = MemoryStore::new();
+        let now = Utc::now();
+        let recent = store.insert_message_record(to(1, "Jane@x.example")).id;
+        let older = store.insert_message_record(to(1, "jane@x.example")).id;
+        let theirs = store.insert_message_record(to(2, "jane@x.example")).id;
+        store.set_message_created_at(recent, now - Duration::hours(1));
+        store.set_message_created_at(older, now - Duration::days(10));
+        store.set_message_created_at(theirs, now - Duration::hours(1));
+
+        let ids = |records: Vec<crate::message::MessageRecord>| {
+            records.into_iter().map(|m| m.id).collect::<Vec<_>>()
+        };
+        let filter = |from: Option<i64>, to: Option<i64>| MessageFilter {
+            rcpt_to: Some("JANE@x.example".into()),
+            from: from.map(|h| now - Duration::hours(h)),
+            to: to.map(|h| now - Duration::hours(h)),
+            ..Default::default()
+        };
+        let all = ServerStore::messages(&store, 1, &filter(None, None))
+            .await
+            .unwrap();
+        assert_eq!(ids(all), vec![older, recent]);
+        let list = |f: MessageFilter| store.messages_filtered(1, &f);
+        assert_eq!(ids(list(filter(Some(24), None))), vec![recent]);
+        assert_eq!(ids(list(filter(None, Some(24)))), vec![older]);
+        assert_eq!(ids(list(filter(Some(24), Some(2)))), Vec::<i64>::new());
+        // both bounds are inclusive
+        let exact = MessageFilter {
+            from: Some(now - Duration::hours(1)),
+            to: Some(now - Duration::hours(1)),
+            ..Default::default()
+        };
+        assert_eq!(ids(list(exact)), vec![recent]);
+        // tenant scoping
+        let other = ServerStore::messages(&store, 2, &filter(Some(24), None))
+            .await
+            .unwrap();
+        assert_eq!(ids(other), vec![theirs]);
+    }
+
+    #[tokio::test]
+    async fn recipients_group_count_page_and_stay_tenant_scoped() {
+        let store = MemoryStore::new();
+        let now = Utc::now();
+        let a1 = store.insert_message_record(to(1, "A@x.example")).id;
+        let a2 = store.insert_message_record(to(1, "a@x.example")).id;
+        let b = store.insert_message_record(to(1, "b@x.example")).id;
+        let old = store.insert_message_record(to(1, "old@x.example")).id;
+        let mut incoming = to(1, "in@x.example");
+        incoming.scope = MessageScope::Incoming;
+        store.insert_message_record(incoming);
+        // another server's mail to the same address never counts
+        store.insert_message_record(to(2, "a@x.example"));
+        store.set_message_created_at(a1, now - Duration::hours(5));
+        store.set_message_created_at(a2, now - Duration::hours(4));
+        store.set_message_created_at(b, now - Duration::hours(1));
+        store.set_message_created_at(old, now - Duration::days(40));
+        store.set_message_status(a1, "Sent");
+        store.set_message_status(a2, "HardFail");
+        store.set_message_status(b, "Held");
+        store.insert_open_record(
+            a1,
+            ActivityEvent {
+                ip_address: None,
+                user_agent: None,
+                url: None,
+                created_at: now,
+            },
+        );
+
+        let page = ServerStore::recipients(&store, 1, &window(30))
+            .await
+            .unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.total_messages, 3);
+        assert_eq!(page.recipients[0].address, "b@x.example");
+        let a = &page.recipients[1];
+        assert_eq!(a.address, "a@x.example");
+        assert_eq!((a.messages, a.sent, a.hard_fail, a.opens), (2, 1, 1, 1));
+        assert_eq!(a.latest_status, "HardFail");
+        assert_eq!(a.latest_message_id, a2);
+        assert_eq!(a.first_message_at, now - Duration::hours(5));
+
+        // sort by messages, latest-status filter, exact address, paging
+        let by_count = RecipientFilter {
+            sort: RecipientSort::Messages,
+            ..window(30)
+        };
+        let page = ServerStore::recipients(&store, 1, &by_count).await.unwrap();
+        assert_eq!(page.recipients[0].address, "a@x.example");
+        let held = RecipientFilter {
+            status: Some("Held".into()),
+            ..window(30)
+        };
+        let page = ServerStore::recipients(&store, 1, &held).await.unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.recipients[0].address, "b@x.example");
+        let exact = RecipientFilter {
+            address: Some("A@X.EXAMPLE".into()),
+            ..window(30)
+        };
+        let page = ServerStore::recipients(&store, 1, &exact).await.unwrap();
+        assert_eq!(page.total, 1);
+        let paged = RecipientFilter {
+            offset: 1,
+            limit: 1,
+            ..window(30)
+        };
+        let page = ServerStore::recipients(&store, 1, &paged).await.unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.recipients.len(), 1);
+        assert_eq!(page.recipients[0].address, "a@x.example");
+
+        // a wider window reaches the old message
+        let page = ServerStore::recipients(&store, 1, &window(90))
+            .await
+            .unwrap();
+        assert_eq!(page.total, 3);
+        // server 2 sees only its own recipient
+        let page = ServerStore::recipients(&store, 2, &window(30))
+            .await
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.recipients[0].messages, 1);
     }
 
     #[tokio::test]
@@ -2933,5 +3322,190 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_held_outgoing_message_is_released_once() {
+        let store = MemoryStore::new();
+        let held = store.insert_message_record(queued(1, None)).id;
+        store.set_message_status(held, "Held");
+
+        // another server does not reach it
+        assert_eq!(
+            store.release_held_message(2, held).await.unwrap(),
+            OutboundRelease::NotFound
+        );
+        let OutboundRelease::Released(record) = store.release_held_message(1, held).await.unwrap()
+        else {
+            panic!("a held message is released");
+        };
+        assert_eq!(record.status, "Pending");
+        assert!(!record.held);
+        // released, it is no longer held
+        assert_eq!(
+            store.release_held_message(1, held).await.unwrap(),
+            OutboundRelease::NotHeld {
+                status: "Pending".into()
+            }
+        );
+
+        let purged = store.insert_message_record(queued(1, None)).id;
+        store.set_message_status(purged, "Held");
+        store.purge_message_content(purged);
+        assert_eq!(
+            store.release_held_message(1, purged).await.unwrap(),
+            OutboundRelease::ContentPurged
+        );
+
+        let mut incoming = queued(1, None);
+        incoming.scope = MessageScope::Incoming;
+        let incoming = store.insert_message_record(incoming).id;
+        store.set_message_status(incoming, "Held");
+        assert_eq!(
+            store.release_held_message(1, incoming).await.unwrap(),
+            OutboundRelease::Incoming
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_a_held_message_removes_it_and_its_records() {
+        let store = MemoryStore::new();
+        let held = store.insert_message_record(queued(1, None)).id;
+        store.set_message_status(held, "Held");
+        store.insert_delivery_record(
+            held,
+            DeliveryRecord {
+                id: 1,
+                status: "Held".into(),
+                details: Some("recipient is on the suppression list".into()),
+                output: None,
+                sent_with_ssl: false,
+                created_at: Utc::now(),
+            },
+        );
+        let sent = store.insert_message_record(queued(1, None)).id;
+        store.set_message_status(sent, "Sent");
+
+        assert_eq!(
+            store.delete_held_message(2, held).await.unwrap(),
+            HeldDeletion::NotFound
+        );
+        assert_eq!(
+            store.delete_held_message(1, sent).await.unwrap(),
+            HeldDeletion::NotHeld {
+                status: "Sent".into()
+            }
+        );
+        assert_eq!(
+            store.delete_held_message(1, held).await.unwrap(),
+            HeldDeletion::Deleted
+        );
+        assert!(store.message(1, held).await.unwrap().is_none());
+        assert!(store.deliveries(1, held).await.unwrap().is_empty());
+        assert!(store.message(1, sent).await.unwrap().is_some());
+        assert_eq!(
+            store.delete_held_message(1, held).await.unwrap(),
+            HeldDeletion::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn outgoing_ids_by_status_page_by_id_and_stay_in_the_tenant() {
+        let store = MemoryStore::new();
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            let id = store.insert_message_record(queued(1, None)).id;
+            store.set_message_status(id, "Held");
+            held.push(id);
+        }
+        let other = store.insert_message_record(queued(2, None)).id;
+        store.set_message_status(other, "Held");
+        let soft = store.insert_message_record(queued(1, None)).id;
+        store.set_message_status(soft, "SoftFail");
+
+        let first = store.outgoing_message_ids(1, "Held", 0, 2).await.unwrap();
+        assert_eq!(first, held[..2]);
+        let rest = store
+            .outgoing_message_ids(1, "Held", first[1], 2)
+            .await
+            .unwrap();
+        assert_eq!(rest, held[2..]);
+        assert_eq!(
+            store
+                .outgoing_message_ids(1, "SoftFail", 0, 10)
+                .await
+                .unwrap(),
+            vec![soft]
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_hold_keeps_the_message_and_records_it() {
+        let store = MemoryStore::new();
+        let held = store.insert_message_record(queued(1, None)).id;
+        store.set_message_status(held, "Held");
+        let sent = store.insert_message_record(queued(1, None)).id;
+        store.set_message_status(sent, "Sent");
+
+        // another server does not reach it
+        assert_eq!(
+            store.cancel_held_message(2, held).await.unwrap(),
+            HoldCancellation::NotFound
+        );
+        assert_eq!(
+            store.cancel_held_message(1, sent).await.unwrap(),
+            HoldCancellation::NotHeld {
+                status: "Sent".into()
+            }
+        );
+        let HoldCancellation::Cancelled(record) = store.cancel_held_message(1, held).await.unwrap()
+        else {
+            panic!("a held message is cancelled");
+        };
+        assert_eq!(record.status, HOLD_CANCELLED_STATUS);
+        assert!(!record.held);
+        let deliveries = store.deliveries(1, held).await.unwrap();
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].status, HOLD_CANCELLED_STATUS);
+        assert_eq!(
+            deliveries[0].details.as_deref(),
+            Some(HOLD_CANCELLED_DETAILS)
+        );
+
+        // final: not held any more, so it is neither cancelled again,
+        // released, deleted nor retried
+        let not_held = || HoldCancellation::NotHeld {
+            status: HOLD_CANCELLED_STATUS.into(),
+        };
+        assert_eq!(
+            store.cancel_held_message(1, held).await.unwrap(),
+            not_held()
+        );
+        assert_eq!(
+            store.release_held_message(1, held).await.unwrap(),
+            OutboundRelease::NotHeld {
+                status: HOLD_CANCELLED_STATUS.into()
+            }
+        );
+        assert_eq!(
+            store.delete_held_message(1, held).await.unwrap(),
+            HeldDeletion::NotHeld {
+                status: HOLD_CANCELLED_STATUS.into()
+            }
+        );
+        assert!(matches!(
+            store.retry_outbound_message(1, held).await.unwrap(),
+            OutboundRetry::NotRetryable { .. }
+        ));
+        assert!(store.message(1, held).await.unwrap().is_some());
+
+        let mut incoming = queued(1, None);
+        incoming.scope = MessageScope::Incoming;
+        let incoming = store.insert_message_record(incoming).id;
+        store.set_message_status(incoming, "Held");
+        assert_eq!(
+            store.cancel_held_message(1, incoming).await.unwrap(),
+            HoldCancellation::Incoming
+        );
     }
 }
