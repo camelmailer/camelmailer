@@ -13,15 +13,15 @@ use camelmailer_api::{build_auth_router, build_oidc_router, ApiState};
 use camelmailer_core::{AdminStore, AuthStore, MemoryStore, NewUser};
 use http_body_util::BodyExt;
 use rsa::traits::PublicKeyParts;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use serde_json::{json, Value};
 use std::sync::{Arc, OnceLock};
 use tower::ServiceExt;
 
 /// One RSA key for the whole test binary (keygen is slow in debug builds).
-fn idp_key() -> &'static RsaPrivateKey {
-    static KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
-    KEY.get_or_init(|| RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap())
+fn idp_key() -> &'static PrivateKey {
+    static KEY: OnceLock<PrivateKey> = OnceLock::new();
+    KEY.get_or_init(|| PrivateKey::new(&mut rand::rngs::SysRng, 2048).unwrap())
 }
 
 fn sign_id_token(claims: &Value) -> String {
@@ -70,8 +70,8 @@ async fn start_mock_idp(email: &'static str, name: &'static str) -> String {
                         "kid": "test",
                         "alg": "RS256",
                         "use": "sig",
-                        "n": URL_SAFE_NO_PAD.encode(public.n().to_bytes_be()),
-                        "e": URL_SAFE_NO_PAD.encode(public.e().to_bytes_be()),
+                        "n": URL_SAFE_NO_PAD.encode(public.n_bytes()),
+                        "e": URL_SAFE_NO_PAD.encode(public.e_bytes()),
                     }]
                 }))
             }),
@@ -149,8 +149,8 @@ async fn start_mock_idp_given_only(email: &'static str, given: &'static str) -> 
                         "kid": "test",
                         "alg": "RS256",
                         "use": "sig",
-                        "n": URL_SAFE_NO_PAD.encode(public.n().to_bytes_be()),
-                        "e": URL_SAFE_NO_PAD.encode(public.e().to_bytes_be()),
+                        "n": URL_SAFE_NO_PAD.encode(public.n_bytes()),
+                        "e": URL_SAFE_NO_PAD.encode(public.e_bytes()),
                     }]
                 }))
             }),

@@ -239,12 +239,11 @@ pub fn build_test_request(
 fn sign_payload(pem: &str, data: &[u8]) -> Option<String> {
     use rsa::pkcs1::DecodeRsaPrivateKey;
     use rsa::pkcs8::DecodePrivateKey;
-    use sha2::{Digest, Sha256};
-    let key = rsa::RsaPrivateKey::from_pkcs8_pem(pem)
-        .or_else(|_| rsa::RsaPrivateKey::from_pkcs1_pem(pem))
+    use rsa::sha2::Sha256;
+    let key = rsa::PrivateKey::from_pkcs8_pem(pem)
+        .or_else(|_| rsa::PrivateKey::from_pkcs1_pem(pem))
         .ok()?;
-    let digest = Sha256::digest(data);
-    let signature = key.sign(rsa::Pkcs1v15Sign::new::<Sha256>(), &digest).ok()?;
+    let signature = key.pkcs1v15_sign::<Sha256>(data).ok()?;
     Some(base64::engine::general_purpose::STANDARD.encode(signature))
 }
 
@@ -393,7 +392,7 @@ mod tests {
     #[test]
     fn signature_is_attached_only_with_a_key_and_sign_enabled() {
         let pem = rsa::pkcs8::EncodePrivateKey::to_pkcs8_pem(
-            &rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 1024).unwrap(),
+            &rsa::PrivateKey::new(&mut rand::rngs::SysRng, 1024).unwrap(),
             rsa::pkcs8::LineEnding::LF,
         )
         .unwrap()
@@ -416,5 +415,25 @@ mod tests {
             .headers
             .iter()
             .any(|(name, _)| name == "X-CamelMailer-Signature"));
+    }
+
+    /// The worker and the test-send path share one signing scheme. Both
+    /// must reproduce the signature the rsa 0.9 code recorded for a fixed
+    /// key and payload, for PKCS#8 and PKCS#1 PEM alike.
+    #[test]
+    fn the_payload_signature_matches_the_recorded_fixture() {
+        let payload =
+            include_bytes!("../../camelmailer-worker/tests/fixtures/webhook_payload.json");
+        let expected = include_str!(
+            "../../camelmailer-worker/tests/fixtures/webhook_signature_signing_key.txt"
+        )
+        .trim();
+        for pem in [
+            include_str!("../../camelmailer-worker/tests/fixtures/test_signing_key.pem"),
+            include_str!("../../camelmailer-worker/tests/fixtures/test_signing_key_pkcs1.pem"),
+        ] {
+            assert_eq!(sign_payload(pem, payload).as_deref(), Some(expected));
+        }
+        assert_eq!(sign_payload("not a pem", payload), None);
     }
 }
