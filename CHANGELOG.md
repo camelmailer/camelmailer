@@ -23,6 +23,16 @@ integration tests) is green.
   `deny.toml`: in the 4.1 line that backend is compiled only on nightly, and
   Camelmailer builds on the pinned stable toolchain.
 
+### Changed
+
+- Dependency updates: `rustls` 0.23.49, `hickory-resolver` 0.26.4, `rcgen`,
+  `roxmltree`, `rand`, `chrono`, `ipnet` and `zip`. rustls 0.23.49 deprecates
+  `ServerConfig::builder()` and `ClientConfig::builder()` and, since 0.23.48,
+  the *ring* provider. TLS configs are now built with
+  `builder_with_provider` and the same protocol versions as before. The
+  *ring* provider stays (aws-lc-rs would need CMake in every build); its
+  deprecation is allowed in one helper per crate.
+
 ## [0.16.0] - 2026-11-15
 
 ### Added
