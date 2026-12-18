@@ -452,6 +452,93 @@ count. A delivered, bounced or held message answers `409
 MessageNotRetryable`; a message whose content data retention already
 removed answers `409 MessageContentPurged`.
 
+### Held messages
+
+The worker holds an outgoing message instead of sending it when the
+recipient is on the server's suppression list (server-wide, or for the
+message's stream). A held message has status `Held` and stays held until
+someone releases or deletes it. Retry does not apply to it.
+
+**Release** sends it after all. Use **Release** on the message in the
+dashboard, or:
+
+```bash
+curl -X POST https://camelmailer.example/api/v2/server/messages/42/release \
+  -H "X-Server-API-Key: $KEY"
+```
+
+The message goes back into the queue with a fresh attempt count, marked as
+a manual release. The worker then skips the checks that hold mail for it, so
+it is sent even though the recipient is still suppressed. The suppression
+itself stays: the next message to that address is held again. A message
+that is not held answers `409 MessageNotHeld`, an incoming one `409
+MessageNotOutgoing` (incoming mail has `/inbound/{id}/retry` and
+`/inbound/{id}/bypass`), and one whose content data retention removed `409
+MessageContentPurged`.
+
+**Delete** removes a held message for good, together with its deliveries,
+opens, clicks, tracking tokens, queue entry and share links (the same rows
+data retention removes):
+
+```bash
+curl -X DELETE https://camelmailer.example/api/v2/server/messages/42 \
+  -H "X-Server-API-Key: $KEY"
+```
+
+Only held messages can be deleted this way; any other message answers `409
+MessageNotHeld`. Data retention remains the way older mail is removed.
+
+### Bulk actions
+
+`POST /api/v2/server/messages/bulk` retries, releases or deletes many
+outgoing messages in one request. Name the `action` (`retry`, `release` or
+`delete`) and either a list of `ids` (at most 500):
+
+```json
+{ "action": "release", "ids": [41, 42, 43] }
+```
+
+or a `filter` with a `status` the action applies to (`Pending`, `SoftFail`
+or `HardFail` for retry, `Held` for release and delete):
+
+```json
+{ "action": "retry", "filter": { "status": "SoftFail" } }
+```
+
+A filter request acts on at most `limit` messages (1 to 500, default 500) in
+id order. When more match, the answer has `"more": true` and a
+`next_after_id`; send the same request again with `filter.after_id` set to
+that value to continue. Each message is handled on its own, and the answer
+reports each one:
+
+```json
+{
+  "action": "release",
+  "results": [
+    { "id": 41, "result": "done" },
+    { "id": 42, "result": "skipped", "reason": "MessageNotHeld",
+      "message": "a message with status Sent is not held" }
+  ],
+  "done": 1,
+  "skipped": 1,
+  "more": false,
+  "next_after_id": null
+}
+```
+
+A skipped message carries the error code the single-message endpoint would
+answer (`NotFound`, `MessageNotHeld`, `MessageNotOutgoing`,
+`MessageNotRetryable`, `MessageContentPurged`). A message of another server
+is reported as `NotFound`. A malformed request (unknown action, no ids or
+filter, both, too many ids, a status the action does not apply to) answers
+`422 ValidationError`.
+
+In the dashboard, select messages in the list to retry, release or delete
+them. While the list is filtered by **Soft fail** or **Held**, the toolbar
+offers **Retry all soft-failed**, **Release all held** and **Delete all
+held**. These act on every such message of the server, whatever the other
+filters show.
+
 ### Local development without a worker
 
 In a local stack that runs only the web and SMTP processes, sends succeed

@@ -254,6 +254,52 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "409": { $ref: "#/components/responses/Conflict" }
 
+  /api/v2/server/messages/bulk:
+    post:
+      tags: [Messages]
+      summary: Retry, release or delete many outgoing messages
+      description: |
+        Give an `action` and either `ids` (at most 500) or a `filter` with a
+        `status` the action applies to (`Pending`, `SoftFail`, `HardFail` for
+        `retry`; `Held` for `release` and `delete`). A filter request acts on
+        at most `limit` matching messages (1 to 500, default 500) in id order;
+        when more match it answers `more: true` and `next_after_id`, to be sent
+        back as `filter.after_id`. Each message is handled on its own and
+        reported as `done`, or `skipped` with the error code the
+        single-message endpoint would answer. Returns
+        `{ action, results: [{ id, result, reason?, message? }], done, skipped, more, next_after_id }`.
+      security: [{ ServerApiKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action:
+                  type: string
+                  enum: [retry, release, delete]
+                ids:
+                  type: array
+                  maxItems: 500
+                  items: { type: integer, format: int64 }
+                filter:
+                  type: object
+                  required: [status]
+                  properties:
+                    status:
+                      type: string
+                      enum: [Pending, SoftFail, HardFail, Held]
+                    after_id: { type: integer, format: int64 }
+                limit:
+                  type: integer
+                  minimum: 1
+                  maximum: 500
+                  default: 500
+      responses:
+        "200": { $ref: "#/components/responses/Success" }
+        "422": { $ref: "#/components/responses/ValidationError" }
   /api/v2/server/messages/{id}:
     get:
       tags: [Messages]
@@ -263,6 +309,25 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Success" }
         "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [Messages]
+      summary: Delete a held outgoing message
+      description: |
+        Removes a `Held` outgoing message with its deliveries, opens, clicks,
+        tracking tokens, queue entry and share links. Returns
+        `{ id, deleted: true }`.
+      security: [{ ServerApiKey: [] }]
+      parameters: [{ $ref: "#/components/parameters/MessageId" }]
+      responses:
+        "200": { $ref: "#/components/responses/Success" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: |
+            `MessageNotHeld` for a message that is not held;
+            `MessageNotOutgoing` for an incoming message.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
   /api/v2/server/messages/{id}/deliveries:
     get:
       tags: [Messages]
@@ -289,6 +354,28 @@ paths:
         "409":
           description: |
             `MessageNotRetryable` for a delivered, bounced or held message;
+            `MessageContentPurged` when data retention removed its content.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+  /api/v2/server/messages/{id}/release:
+    post:
+      tags: [Messages]
+      summary: Release a held outgoing message
+      description: |
+        Puts a `Held` outgoing message back into the queue as a manual
+        release with a fresh attempt count. The worker skips the checks that
+        hold mail (the suppression list) for it. Returns
+        `{ message, released: true }`.
+      security: [{ ServerApiKey: [] }]
+      parameters: [{ $ref: "#/components/parameters/MessageId" }]
+      responses:
+        "200": { $ref: "#/components/responses/Success" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: |
+            `MessageNotHeld` for a message that is not held;
+            `MessageNotOutgoing` for an incoming message;
             `MessageContentPurged` when data retention removed its content.
           content:
             application/json:
