@@ -59,7 +59,7 @@ tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 base64 = "0.23"
 mail-builder = "2"
-mailparse = "0.18"
+mailparse = "0.19"
 rand = "0.10"
 hmac = "0.12"
 md-5 = "0.10"
