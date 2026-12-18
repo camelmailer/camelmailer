@@ -6,8 +6,9 @@
 // affordance, a distinct tinted header, roomy hairline-divided rows, a
 // one-scale text-sm chrome, normal-case headers, left-aligned data
 // columns (numbers included) with only the trailing actions column
-// right-aligned, real loading/empty states and a client-side pagination
-// footer (rows-per-page + prev/next). Every dashboard table reuses this.
+// right-aligned, real loading/empty states and a pagination footer
+// (rows-per-page + prev/next). Paging and sorting run client-side, or on
+// the server when `manual` is given. Every dashboard table reuses this.
 
 import * as React from "react"
 import {
@@ -15,11 +16,13 @@ import {
   type ColumnDef,
   type ColumnFiltersState,
   type Header,
+  type PaginationState,
   type RowData,
   type RowSelectionState,
   type SortingState,
   type TableFeatures,
   flexRender,
+  functionalUpdate,
   useTable,
 } from "@tanstack/react-table"
 import {
@@ -76,11 +79,24 @@ export type DataTableColumn<TData extends RowData, TValue extends CellData = Cel
   TValue
 >
 
+/** Server-side paging (and optionally sorting) for a {@link DataTable}: `data`
+ *  is already one page, `rowCount` is the total the server reported. */
+export type DataTableManual = {
+  rowCount: number
+  pagination: PaginationState
+  onPaginationChange: (pagination: PaginationState) => void
+  /** Controlled server-side sorting. Without it, sorting is turned off. */
+  sorting?: SortingState
+  onSortingChange?: (sorting: SortingState) => void
+}
+
 export type DataTableFilter = {
   /** The column id to filter on (its value must match an option value). */
   columnId: string
   label: string
   options: { label: string; value: string }[]
+  /** The option selected when the table first renders (default: All). */
+  defaultValue?: string
 }
 
 const PAGE_SIZES = [10, 20, 50, 100]
@@ -129,6 +145,7 @@ export function DataTable<TData extends RowData>({
   fillHeight = false,
   getRowId,
   bulkActions,
+  manual,
 }: {
   columns: DataTableColumn<TData>[]
   data: TData[]
@@ -152,9 +169,16 @@ export function DataTable<TData extends RowData>({
    *  in the toolbar while rows are selected. The header checkbox takes the
    *  rows of the current page, after search and filters. */
   bulkActions?: (selected: TData[], clear: () => void) => React.ReactNode
+  /** Page (and sort) on the server. Search and filters then live outside
+   *  the table (`searchable={false}`), since the rows are only one page. */
+  manual?: DataTableManual
 }) {
   const [sorting, setSorting] = React.useState<SortingState>([])
-  const [columnFilters, setColumnFilters] = React.useState<ColumnFiltersState>([])
+  const [columnFilters, setColumnFilters] = React.useState<ColumnFiltersState>(() =>
+    filters
+      .filter((f) => f.defaultValue !== undefined)
+      .map((f) => ({ id: f.columnId, value: f.defaultValue })),
+  )
   const [globalFilter, setGlobalFilter] = React.useState("")
   const [rowSelection, setRowSelection] = React.useState<RowSelectionState>({})
 
@@ -183,23 +207,42 @@ export function DataTable<TData extends RowData>({
     return [select, ...columns]
   }, [bulkActions, columns])
 
+  const manualSorting = !!manual?.onSortingChange
   const table = useTable({
     features,
     data,
     columns: allColumns,
-    state: { sorting, columnFilters, globalFilter, rowSelection },
+    state: {
+      sorting: manualSorting ? (manual!.sorting ?? []) : sorting,
+      columnFilters,
+      globalFilter,
+      rowSelection,
+      ...(manual ? { pagination: manual.pagination } : {}),
+    },
     enableRowSelection: !!bulkActions,
     onRowSelectionChange: setRowSelection,
     getRowId: getRowId ? (row) => getRowId(row) : undefined,
-    onSortingChange: setSorting,
+    onSortingChange: manualSorting
+      ? (updater) => manual!.onSortingChange!(functionalUpdate(updater, manual!.sorting ?? []))
+      : setSorting,
     onColumnFiltersChange: setColumnFilters,
     onGlobalFilterChange: setGlobalFilter,
     globalFilterFn: searchRows<TData>(searchKeys),
     initialState: { pagination: { pageIndex: 0, pageSize: initialPageSize } },
+    ...(manual
+      ? {
+          manualPagination: true,
+          manualSorting,
+          enableSorting: manualSorting,
+          rowCount: manual.rowCount,
+          onPaginationChange: (updater) =>
+            manual.onPaginationChange(functionalUpdate(updater, manual.pagination)),
+        }
+      : {}),
   })
 
   const rows = table.getRowModel().rows
-  const total = table.getFilteredRowModel().rows.length
+  const total = manual ? manual.rowCount : table.getFilteredRowModel().rows.length
   const { pageIndex, pageSize } = table.state.pagination
   const first = total === 0 ? 0 : pageIndex * pageSize + 1
   const last = Math.min((pageIndex + 1) * pageSize, total)

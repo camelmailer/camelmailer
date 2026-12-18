@@ -11,7 +11,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.16.0"
+version = "0.17.0"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/camelmailer/camelmailer"
@@ -29,7 +29,7 @@ async-trait = "0.1"
 hickory-resolver = "0.26"
 futures-util = "0.3"
 idna = "1"
-jsonwebtoken = { version = "11", default-features = false, features = ["rust_crypto"] }
+jsonwebtoken = { version = "12", default-features = false, features = ["rust_crypto"] }
 rcgen = "0.14"
 roxmltree = "0.21"
 flate2 = "1"

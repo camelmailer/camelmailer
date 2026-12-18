@@ -10,13 +10,25 @@ use camelmailer_core::{AdminStore, NodeRegistration};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// Entries not seen for this many days are removed.
+/// Entries not seen for this many days are removed (a process that
+/// disappeared without shutting down, so it shows as stale until then).
 pub const PRUNE_AFTER_DAYS: u32 = 7;
+
+/// Entries stopped for more than this many hours are removed. A graceful
+/// shutdown marks an entry stopped, and every replaced container leaves one
+/// behind, so these go sooner than the stale ones.
+pub const PRUNE_STOPPED_AFTER_HOURS: u32 = 24;
 
 /// Prune once per this many beats (hourly at the default 30 s interval).
 const PRUNE_EVERY_BEATS: u64 = 120;
 
 /// The registration of one process in `role` (`web`, `smtp` or `worker`).
+///
+/// Besides the role's own `details` it records the configured public
+/// addresses, the local addresses the operating system sends from
+/// (`detected_addresses`, private inside a Docker network) and whether the
+/// node name was configured, so the dashboard can point at
+/// `cluster.public_addresses` and `cluster.node_name` where they are missing.
 pub fn registration(
     cluster: &camelmailer_config::Cluster,
     instance_id: String,
@@ -28,6 +40,17 @@ pub fn registration(
         object.insert(
             "public_addresses".into(),
             serde_json::json!(cluster.public_addresses),
+        );
+        let (v4, v6) = camelmailer_worker::reverse_dns::host_addresses();
+        let detected: Vec<String> = [v4, v6]
+            .into_iter()
+            .flatten()
+            .map(|ip| ip.to_string())
+            .collect();
+        object.insert("detected_addresses".into(), serde_json::json!(detected));
+        object.insert(
+            "node_name_configured".into(),
+            serde_json::json!(!cluster.node_name.trim().is_empty()),
         );
     }
     NodeRegistration {
@@ -65,7 +88,7 @@ async fn beat(store: &dyn AdminStore, node: &NodeRegistration, healthy: &mut boo
 }
 
 /// Register `node` now and every `interval` until the task is aborted;
-/// prune long-gone entries hourly.
+/// prune stopped and long-gone entries hourly.
 pub fn spawn_heartbeat(
     store: Arc<dyn AdminStore>,
     node: NodeRegistration,
@@ -80,7 +103,10 @@ pub fn spawn_heartbeat(
             ticker.tick().await;
             beat(store.as_ref(), &node, &mut healthy).await;
             if beats.is_multiple_of(PRUNE_EVERY_BEATS) {
-                if let Err(error) = store.prune_cluster_nodes(PRUNE_AFTER_DAYS).await {
+                if let Err(error) = store
+                    .prune_cluster_nodes(PRUNE_AFTER_DAYS, PRUNE_STOPPED_AFTER_HOURS)
+                    .await
+                {
                     tracing::debug!(%error, "could not prune the cluster topology");
                 }
             }
@@ -139,6 +165,8 @@ mod tests {
         assert_eq!(node.node_name, "mail-1");
         assert_eq!(node.details["threads"], 4);
         assert_eq!(node.details["public_addresses"][0], "49.13.35.233");
+        assert_eq!(node.details["node_name_configured"], true);
+        assert!(node.details["detected_addresses"].is_array());
 
         let handle = spawn_heartbeat(store.clone(), node.clone(), Duration::from_millis(20));
         tokio::time::sleep(Duration::from_millis(30)).await;

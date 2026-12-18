@@ -26,7 +26,24 @@ version, the time since its last heartbeat and its status:
 For workers the page lists the queue leases they hold (delivery queue,
 webhooks, lifecycle events) and the age of the oldest lock. Locks held under
 an id no registered worker has belong to a worker that is gone; they move on
-once the lease runs out. Above the table: the load balancer address and the
+once the lease runs out.
+
+Only live entries show by default. Stale and stopped ones sit behind the
+*Status* filter, and a line below each table says how many there are. A
+stopped entry is removed after 24 hours, a stale one after seven days.
+
+Each host shows the addresses it is known by: `cluster.public_addresses`
+when set, otherwise the address the process detected itself, marked
+*(detected)*. Two hints point at missing settings, typical for Docker:
+
+- every address of the host is private, loopback or link-local (such as
+  `172.18.0.5`): set `cluster.public_addresses` (env
+  `CAMELMAILER_PUBLIC_ADDRESSES`) to the addresses receivers see;
+- the host name is a container id (12 or 64 hex characters) and
+  `cluster.node_name` is not set: set it (env `CAMELMAILER_NODE_NAME`), so a
+  replaced container keeps the host's name.
+
+Above the table: the load balancer address and the
 inbound hostname from the `cluster` configuration, and a warning when live
 processes run different versions (expected only during a rolling update).
 Below it: every IP pool with its addresses, their IPv4/IPv6 values and host
@@ -46,7 +63,11 @@ set PTR 203.0.113.21 → out1.mail.example.com (at your hosting provider)
 *Copy all failing instructions* puts every line that is not ok on the
 clipboard, ready for a ticket to the DNS or hosting team. What is checked:
 
-- A/AAAA of the inbound hostname point at the load balancer;
+- A/AAAA of the inbound hostname point at the load balancer. Without
+  `cluster.inbound_hostname` the check uses `camelmailer.smtp_hostname` and
+  says that it is a fallback;
+- the installation's own host names, `camelmailer.web_hostname` and
+  `camelmailer.smtp_hostname`, resolve;
 - the PTR record of every sending address (both values of every pool address,
   and the public addresses of the nodes for servers without a pool);
 - forward-confirmed reverse DNS: the PTR name resolves back to the address;
@@ -58,6 +79,16 @@ clipboard, ready for a ticket to the DNS or hosting team. What is checked:
   record (`p=none` is a warning, with the record to move to `p=quarantine`);
 - domains with an inbound route and the return-path domain have their MX on
   the installation (a wrong MX fails); the tracking host name resolves.
+
+Host names left at their example defaults (`*.example.com`) are not checked.
+Whatever a complete check still needs is listed above the results under
+*Settings missing for a complete check*, for example `cluster.inbound_hostname`
+or `cluster.public_addresses` when no worker reports a public address (also
+in the response as `missing_configuration`).
+
+Per-server track domains are verified through the API
+(`…/track_domains/{id}/verify`), by CNAME or, behind a reverse proxy, by an
+HTTP check: see [Tracking](tracking.md#behind-a-reverse-proxy).
 
 Results are cached for a minute; *Refresh* looks everything up again.
 

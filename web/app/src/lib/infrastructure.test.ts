@@ -3,6 +3,7 @@ import {
   candidateProblems,
   checkLabel,
   candidateQuery,
+  hiddenCount,
   hostRows,
   instructionsText,
   shortDuration,
@@ -134,6 +135,20 @@ describe("topology helpers", () => {
     expect(rows[0].leases).toBe(4)
     expect(rows[0].public_addresses).toEqual(["49.13.35.233"])
     expect(rows[1].status).toBe("stale")
+  })
+
+  it("collects detected addresses and hints per host, without stopped processes", () => {
+    const hint = { code: "private_addresses", message: "Set cluster.public_addresses." }
+    const rows = hostRows([
+      node({ instance_id: "w1", node_name: "3f4e5a6b7c8d", addresses: ["172.18.0.5"], address_source: "detected", hints: [hint] }),
+      node({ instance_id: "s1", role: "smtp", node_name: "3f4e5a6b7c8d", addresses: ["172.18.0.5"], address_source: "detected", hints: [hint] }),
+      node({ instance_id: "old", node_name: "9a8b7c6d5e4f", status: "stopped", hints: [hint] }),
+    ])
+    expect(rows[0].detected_addresses).toEqual(["172.18.0.5"])
+    expect(rows[0].public_addresses).toEqual([])
+    expect(rows[0].hints).toEqual([hint])
+    expect(rows[1].hints).toEqual([])
+    expect(hiddenCount(rows)).toBe(1)
   })
 
   it("formats short durations", () => {
