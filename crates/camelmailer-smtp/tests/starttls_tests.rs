@@ -222,16 +222,20 @@ fn recording_tls_connector() -> (
     tokio_rustls::TlsConnector,
     Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
 ) {
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = camelmailer_smtp::server::ring_provider();
     let _ = provider.clone().install_default();
     let presented = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let client_config = rustls::ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert {
-            provider: rustls::crypto::ring::default_provider(),
-            presented: presented.clone(),
-        }))
-        .with_no_client_auth();
+    let client_config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
+        camelmailer_smtp::server::ring_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("ring supports the default protocol versions")
+    .dangerous()
+    .with_custom_certificate_verifier(Arc::new(AcceptAnyCert {
+        provider: camelmailer_smtp::server::ring_provider(),
+        presented: presented.clone(),
+    }))
+    .with_no_client_auth();
     (
         tokio_rustls::TlsConnector::from(Arc::new(client_config)),
         presented,
