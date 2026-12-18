@@ -197,6 +197,7 @@ pub fn sign_and_prepend(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rsa::sha2::Sha256 as RsaSha256;
     use rsa::signature::Verifier;
 
     fn test_signer() -> Signer {
@@ -264,7 +265,7 @@ mod tests {
             .decode(signature_b64)
             .unwrap();
         let domain_public = Signer::from_pem(domain_key_pem()).unwrap().public_key();
-        let verifying_key = rsa::pkcs1v15::VerifyingKey::<Sha256>::new(domain_public);
+        let verifying_key = rsa::pkcs1v15::VerifyingKey::<RsaSha256>::new(domain_public);
         let signature = rsa::pkcs1v15::Signature::try_from(signature_bytes.as_slice()).unwrap();
         verifying_key
             .verify(signing_input.as_bytes(), &signature)
@@ -340,7 +341,7 @@ mod tests {
         let signature_bytes = base64::engine::general_purpose::STANDARD
             .decode(signature_b64)
             .unwrap();
-        let verifying_key = rsa::pkcs1v15::VerifyingKey::<Sha256>::new(signer.public_key());
+        let verifying_key = rsa::pkcs1v15::VerifyingKey::<RsaSha256>::new(signer.public_key());
         let signature = rsa::pkcs1v15::Signature::try_from(signature_bytes.as_slice()).unwrap();
         verifying_key
             .verify(signing_input.as_bytes(), &signature)
@@ -353,5 +354,32 @@ mod tests {
         let signed = sign_and_prepend(raw, "org.example", "postal", &test_signer(), 1);
         assert!(signed.starts_with(b"DKIM-Signature: "));
         assert!(signed.ends_with(raw));
+    }
+
+    /// The exact header the rsa 0.9 code produced for a fixed message,
+    /// key and timestamp. PKCS#1 v1.5 signatures are deterministic, so any
+    /// change here means receivers would see different bytes.
+    #[test]
+    fn the_header_matches_the_recorded_fixture() {
+        let raw = b"From: Sender <sender@org.example>\r\nTo: rcpt@dest.example\r\nSubject: Fixture\r\nDate: Tue, 14 Nov 2023 22:13:20 +0000\r\nMessage-ID: <fixture@org.example>\r\n\r\nHello,\r\n\r\nthis body is  signed.\r\n\r\n";
+        let cases = [
+            (
+                include_str!("../tests/fixtures/test_signing_key.pem"),
+                include_str!("../tests/fixtures/dkim_signature_signing_key.txt"),
+            ),
+            (
+                include_str!("../tests/fixtures/test_signing_key_pkcs1.pem"),
+                include_str!("../tests/fixtures/dkim_signature_signing_key.txt"),
+            ),
+            (
+                domain_key_pem(),
+                include_str!("../tests/fixtures/dkim_signature_domain_key.txt"),
+            ),
+        ];
+        for (pem, expected) in cases {
+            let signer = Signer::from_pem(pem).unwrap();
+            let header = sign(raw, "org.example", "postal", &signer, 1_700_000_000);
+            assert_eq!(header, expected.trim());
+        }
     }
 }
