@@ -7,11 +7,12 @@
 //! parallel without interfering.
 
 use camelmailer_core::{
-    AdminStore, CredentialType, DomainOwner, HeldDeletion, IdempotencyRequest, ImportClick,
-    ImportDelivery, ImportEvent, ImportMessage, MessageFilter, MessageScope, NewOrgEmailDomain,
-    NewOrgSsoConnection, NewOrganization, NewRoute, NewServer, NewWebhook, OrgSsoConnectionUpdate,
-    OrgSsoStore, OutboundRelease, OutboundRetry, QueuedMessage, Role, RouteMode, SendPlanItem,
-    ServerMode, ServerStore, SsoKind, Store, StoreSendOutcome, TrackingStore, TrackingTarget,
+    AdminStore, CredentialType, DomainOwner, HeldDeletion, HoldCancellation, IdempotencyRequest,
+    ImportClick, ImportDelivery, ImportEvent, ImportMessage, MessageFilter, MessageScope,
+    NewOrgEmailDomain, NewOrgSsoConnection, NewOrganization, NewRoute, NewServer, NewWebhook,
+    OrgSsoConnectionUpdate, OrgSsoStore, OutboundRelease, OutboundRetry, QueuedMessage, Role,
+    RouteMode, SendPlanItem, ServerMode, ServerStore, SsoKind, Store, StoreSendOutcome,
+    TrackingStore, TrackingTarget,
 };
 use camelmailer_db::{PgMessageSink, PgStore};
 use sqlx::{PgPool, Postgres, Row};
