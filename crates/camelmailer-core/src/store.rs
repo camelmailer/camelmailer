@@ -1471,6 +1471,52 @@ impl MemoryStore {
         HeldDeletion::Deleted
     }
 
+    /// Cancel the hold on a held outgoing message (test read model): it
+    /// becomes `HoldCancelled` with a `HoldCancelled` delivery entry.
+    /// Mirrors `PgMessageSink::cancel_held` (which also queues the
+    /// `MessageHoldCancelled` webhooks; this model keeps no webhook queue).
+    pub fn cancel_hold(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> crate::server_store::HoldCancellation {
+        use crate::server_store::{
+            DeliveryRecord, HoldCancellation, HOLD_CANCELLED_DETAILS, HOLD_CANCELLED_STATUS,
+        };
+        let delivery_id = self.next_id() as i64;
+        let mut inner = self.inner.write().unwrap();
+        let Some(message) = inner
+            .messages
+            .iter_mut()
+            .find(|m| m.id == message_id && m.server_id == server_id)
+        else {
+            return HoldCancellation::NotFound;
+        };
+        if message.scope != "outgoing" {
+            return HoldCancellation::Incoming;
+        }
+        if message.status != "Held" {
+            return HoldCancellation::NotHeld {
+                status: message.status.clone(),
+            };
+        }
+        message.status = HOLD_CANCELLED_STATUS.into();
+        message.held = false;
+        let record = message.clone();
+        inner.message_deliveries.push((
+            message_id,
+            DeliveryRecord {
+                id: delivery_id,
+                status: HOLD_CANCELLED_STATUS.into(),
+                details: Some(HOLD_CANCELLED_DETAILS.into()),
+                output: None,
+                sent_with_ssl: false,
+                created_at: chrono::Utc::now(),
+            },
+        ));
+        HoldCancellation::Cancelled(Box::new(record))
+    }
+
     /// Ids of a server's outgoing messages with `status` above `after_id`,
     /// ascending, at most `limit` (test read model).
     pub fn outgoing_ids_with_status(

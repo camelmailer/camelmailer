@@ -5,7 +5,7 @@
 use crate::app::{
     find_server, paginate, render_deleted, render_error, render_not_found,
     render_parameter_missing, render_store_error, render_success, render_validation_error,
-    ApiResponse, ApiState, PaginationParams, Principal, RequestStart,
+    ActingRole, ApiResponse, ApiState, PaginationParams, Principal, RequestStart,
 };
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -1222,6 +1222,29 @@ pub(crate) async fn domains_health(
 // ------------------------------------------------------------- credentials
 
 fn credential_json(credential: &Credential) -> Value {
+    credential_view(credential, true)
+}
+
+/// Whether the caller may see credential secrets. Viewers may not: an API
+/// key is full machine access to the server API and an SMTP key sends
+/// mail, both beyond the read-only role. Root principals and members and
+/// above see them.
+fn reveals_credential_keys(acting: Option<&ActingRole>) -> bool {
+    match acting.and_then(|acting| acting.0) {
+        Some(role) => role >= camelmailer_core::Role::Member,
+        None => true,
+    }
+}
+
+/// A credential as JSON; without `reveal` the secret `key` of an API or
+/// SMTP credential is `null` (an SMTP-IP credential's key is the address
+/// range, which stays visible).
+fn credential_view(credential: &Credential, reveal: bool) -> Value {
+    let key = if reveal || credential.credential_type == CredentialType::SmtpIp {
+        Some(credential.key.as_str())
+    } else {
+        None
+    };
     json!({
         "id": credential.id,
         "uuid": credential.uuid,
@@ -1231,7 +1254,7 @@ fn credential_json(credential: &Credential) -> Value {
             CredentialType::SmtpIp => "SMTP-IP",
         },
         "name": credential.name,
-        "key": credential.key,
+        "key": key,
         "hold": credential.hold,
         "last_used_at": credential.last_used_at.map(|at| at.to_rfc3339()),
     })
@@ -1240,9 +1263,11 @@ fn credential_json(credential: &Credential) -> Value {
 pub(crate) async fn credentials_index(
     State(state): State<Arc<ApiState>>,
     start: axum::Extension<RequestStart>,
+    acting: Option<axum::Extension<ActingRole>>,
     Path((org, server)): Path<(String, String)>,
     Query(params): Query<PaginationParams>,
 ) -> ApiResponse {
+    let reveal = reveals_credential_keys(acting.as_ref().map(|acting| &acting.0));
     let server = match require_server(&state, &start, &org, &server).await {
         Ok(server) => server,
         Err(response) => return response,
@@ -1255,7 +1280,11 @@ pub(crate) async fn credentials_index(
             ok(
                 &start,
                 json!({
-                    "credentials": result.items.iter().map(credential_json).collect::<Vec<_>>(),
+                    "credentials": result
+                        .items
+                        .iter()
+                        .map(|credential| credential_view(credential, reveal))
+                        .collect::<Vec<_>>(),
                     "pagination": result.pagination,
                 }),
             )
@@ -1358,12 +1387,14 @@ async fn require_credential(
 pub(crate) async fn credentials_show(
     State(state): State<Arc<ApiState>>,
     start: axum::Extension<RequestStart>,
+    acting: Option<axum::Extension<ActingRole>>,
     Path((org, server, id)): Path<(String, String, String)>,
 ) -> ApiResponse {
+    let reveal = reveals_credential_keys(acting.as_ref().map(|acting| &acting.0));
     match require_credential(&state, &start, &org, &server, &id).await {
         Ok(credential) => ok(
             &start,
-            json!({ "credential": credential_json(&credential) }),
+            json!({ "credential": credential_view(&credential, reveal) }),
         ),
         Err(response) => response,
     }

@@ -8,8 +8,9 @@
 //! admin auth middleware.
 
 use crate::app::{
-    paginate, permalink_from, render_error, render_success, server_json, timing_middleware,
-    ApiState, PaginationParams, RequestStart,
+    find_organization, paginate, permalink_from, render_error, render_not_found,
+    render_store_error, render_success, server_json, session_user, timing_middleware,
+    two_factor_gate, ApiState, PaginationParams, RequestStart,
 };
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -20,11 +21,12 @@ use axum::{Json, Router};
 use base64::Engine;
 use camelmailer_core::mime::{self, Address, Attachment, BuildParams};
 use camelmailer_core::{
-    ActivityEvent, Campaign, CampaignStats, DeliveryRecord, HeldDeletion, IdempotencyLookup,
-    IdempotencyRequest, MessageFilter, MessageRecord, MessageScope, MessageStream, NewCampaign,
-    NewStream, NewTemplate, OutboundRelease, OutboundRetry, PendingUnsubscribeToken, QueuedMessage,
-    SendOperationItem, SendOperationResult, SendPlanItem, SendPlanMessage, Server, ServerContext,
-    StoreSendOutcome, StoredSendResult, Template, RETRYABLE_OUTBOUND_STATUSES,
+    ActivityEvent, Campaign, CampaignStats, DeliveryRecord, HeldDeletion, HoldCancellation,
+    IdempotencyLookup, IdempotencyRequest, MessageFilter, MessageRecord, MessageScope,
+    MessageStream, NewCampaign, NewStream, NewTemplate, OutboundRelease, OutboundRetry,
+    PendingUnsubscribeToken, QueuedMessage, SendOperationItem, SendOperationResult, SendPlanItem,
+    SendPlanMessage, Server, ServerContext, StoreSendOutcome, StoredSendResult, Template,
+    RETRYABLE_OUTBOUND_STATUSES,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -35,9 +37,110 @@ type ApiError = (StatusCode, String, String);
 /// Rendered (subject, html_body, text_body) fields of a template.
 type RenderedFields = (Option<String>, Option<String>, Option<String>);
 
-/// Resolve the `X-Server-API-Key` header to a server, reject suspended
-/// servers, and inject the resolved `Server` (+ `ServerContext`) as request
-/// extensions for the handlers.
+/// The header that picks the mail server for session access to the server
+/// API: `{organization permalink}/{server permalink}`, sent together with
+/// `Authorization: Bearer` (the dashboard does this).
+pub(crate) const SESSION_SERVER_HEADER: &str = "X-CamelMailer-Server";
+
+/// The role a session needs for a server API request. Reads are open to
+/// every member of the organization, viewers included; anything that
+/// changes data (sending, retrying, releasing, deleting or cancelling
+/// messages, editing templates, streams and campaigns) needs `member`, the
+/// same rule the admin API applies to the resources of a server. Rendering
+/// a template preview changes nothing and stays open to viewers.
+fn session_required_role(method: &axum::http::Method, path: &str) -> camelmailer_core::Role {
+    use axum::http::Method;
+    use camelmailer_core::Role;
+    if *method == Method::GET || *method == Method::HEAD {
+        return Role::Viewer;
+    }
+    let path = path.strip_prefix("/api/v2/server").unwrap_or(path);
+    let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    if *method == Method::POST && matches!(segments.as_slice(), ["templates", _, "render"]) {
+        return Role::Viewer;
+    }
+    Role::Member
+}
+
+/// Session access to the server API: resolve the bearer session and the
+/// server named in [`SESSION_SERVER_HEADER`], check membership (404 for an
+/// unknown server or an organization the user is not in, as the admin API
+/// does), the organization's two-factor requirement and the role the
+/// request needs.
+async fn session_server(
+    state: &ApiState,
+    headers: &HeaderMap,
+    method: &axum::http::Method,
+    path: &str,
+    selector: &str,
+    start: Option<&RequestStart>,
+) -> Result<Server, Response> {
+    let unauthorized = || {
+        render_error(
+            start,
+            StatusCode::UNAUTHORIZED,
+            "Unauthorized",
+            "Session access to the server API needs an Authorization: Bearer session token",
+        )
+        .into_response()
+    };
+    let Some(auth_store) = state.auth_store.clone() else {
+        return Err(unauthorized());
+    };
+    let Some(user) = session_user(state, &auth_store, headers, start).await? else {
+        return Err(unauthorized());
+    };
+    let not_found = || render_not_found(start).into_response();
+    let Some((org_permalink, server_permalink)) = selector.split_once('/') else {
+        return Err(not_found());
+    };
+    let organization = find_organization(state, org_permalink.trim())
+        .await
+        .map_err(|error| render_store_error(start, error).into_response())?
+        .ok_or_else(not_found)?;
+    let role = if user.admin {
+        None
+    } else {
+        let membership = auth_store
+            .membership(organization.id, user.id)
+            .await
+            .map_err(|error| render_store_error(start, error).into_response())?
+            .ok_or_else(not_found)?;
+        Some(membership.role)
+    };
+    let server = state
+        .store
+        .server_by_permalink(organization.id, server_permalink.trim())
+        .await
+        .map_err(|error| render_store_error(start, error).into_response())?
+        .ok_or_else(not_found)?;
+    two_factor_gate(&auth_store, &organization, &user, start).await?;
+    if let Some(role) = role {
+        let required = session_required_role(method, path);
+        if role < required {
+            return Err(render_error(
+                start,
+                StatusCode::FORBIDDEN,
+                "Forbidden",
+                &format!(
+                    "This action requires the {} role in this organization",
+                    required.as_str()
+                ),
+            )
+            .into_response());
+        }
+    }
+    Ok(server)
+}
+
+/// Resolve the caller to a server, reject suspended servers, and inject the
+/// resolved `Server` (+ `ServerContext`) as request extensions for the
+/// handlers.
+///
+/// Two ways in: an `X-Server-API-Key` (machine access with the full API,
+/// as documented), or a user session (`Authorization: Bearer` plus
+/// [`SESSION_SERVER_HEADER`]), which is how the dashboard calls this API
+/// and which follows the organization roles. A key wins when both are sent.
 async fn server_auth_middleware(
     State(state): State<Arc<ApiState>>,
     mut request: Request,
@@ -51,15 +154,39 @@ async fn server_auth_middleware(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_string();
+    let selector = request
+        .headers()
+        .get(SESSION_SERVER_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
 
     if key.is_empty() {
-        return render_error(
-            start.as_ref(),
-            StatusCode::UNAUTHORIZED,
-            "Unauthorized",
-            "Missing X-Server-API-Key header",
-        )
-        .into_response();
+        let Some(selector) = selector else {
+            return render_error(
+                start.as_ref(),
+                StatusCode::UNAUTHORIZED,
+                "Unauthorized",
+                "Missing X-Server-API-Key header",
+            )
+            .into_response();
+        };
+        let headers = request.headers().clone();
+        let method = request.method().clone();
+        let path = request.uri().path().to_string();
+        let server =
+            match session_server(&state, &headers, &method, &path, &selector, start.as_ref()).await
+            {
+                Ok(server) => server,
+                Err(response) => return response,
+            };
+        if server.suspended {
+            return suspended(start.as_ref());
+        }
+        request.extensions_mut().insert(ServerContext(server.id));
+        request.extensions_mut().insert(server);
+        return next.run(request).await;
     }
 
     let server = match state.store.server_for_api_token(&key).await {
@@ -85,18 +212,22 @@ async fn server_auth_middleware(
     };
 
     if server.suspended {
-        return render_error(
-            start.as_ref(),
-            StatusCode::UNAUTHORIZED,
-            "Unauthorized",
-            "This server has been suspended",
-        )
-        .into_response();
+        return suspended(start.as_ref());
     }
 
     request.extensions_mut().insert(ServerContext(server.id));
     request.extensions_mut().insert(server);
     next.run(request).await
+}
+
+fn suspended(start: Option<&RequestStart>) -> Response {
+    render_error(
+        start,
+        StatusCode::UNAUTHORIZED,
+        "Unauthorized",
+        "This server has been suspended",
+    )
+    .into_response()
 }
 
 /// `GET /api/v2/server` — the server the token is scoped to (proves scoping,
@@ -1127,6 +1258,36 @@ async fn message_delete(
     }
 }
 
+/// `POST /api/v2/server/messages/{id}/cancel`: cancel the hold on a held
+/// outgoing message, as Postal's `cancel_hold` does. The message becomes
+/// `HoldCancelled`: it stays in the history with a `HoldCancelled` delivery
+/// entry, webhooks get `MessageHoldCancelled`, and it is never sent. That
+/// is final; release, delete and retry refuse it afterwards. A message that
+/// is not held answers 409 `MessageNotHeld`, an incoming one 409
+/// `MessageNotOutgoing`.
+async fn message_cancel(
+    State(state): State<Arc<ApiState>>,
+    start: axum::Extension<RequestStart>,
+    server: axum::Extension<Server>,
+    Path(id): Path<i64>,
+) -> Response {
+    let store = match server_store(&state) {
+        Some(store) => store,
+        None => return storage_unconfigured(&start.0),
+    };
+    match store.cancel_held_message(server.0.id, id).await {
+        Ok(HoldCancellation::Cancelled(message)) => render_success(
+            Some(&start.0),
+            StatusCode::OK,
+            json!({ "message": message_json(&message), "hold_cancelled": true }),
+        )
+        .into_response(),
+        Ok(HoldCancellation::NotFound) => not_found(&start.0),
+        Ok(other) => refused(&start.0, bulk_outcome_cancel(other)),
+        Err(error) => internal_error(&start.0, &error.to_string()),
+    }
+}
+
 /// The most messages one bulk request acts on, by id list or by filter.
 pub(crate) const BULK_MESSAGE_LIMIT: usize = 500;
 
@@ -1136,6 +1297,7 @@ enum BulkAction {
     Retry,
     Release,
     Delete,
+    Cancel,
 }
 
 impl BulkAction {
@@ -1144,6 +1306,7 @@ impl BulkAction {
             "retry" => Some(Self::Retry),
             "release" => Some(Self::Release),
             "delete" => Some(Self::Delete),
+            "cancel" => Some(Self::Cancel),
             _ => None,
         }
     }
@@ -1153,6 +1316,7 @@ impl BulkAction {
             Self::Retry => "retry",
             Self::Release => "release",
             Self::Delete => "delete",
+            Self::Cancel => "cancel",
         }
     }
 
@@ -1160,7 +1324,7 @@ impl BulkAction {
     fn statuses(self) -> &'static [&'static str] {
         match self {
             Self::Retry => &RETRYABLE_OUTBOUND_STATUSES,
-            Self::Release | Self::Delete => &["Held"],
+            Self::Release | Self::Delete | Self::Cancel => &["Held"],
         }
     }
 }
@@ -1241,6 +1405,17 @@ fn bulk_outcome_delete(outcome: HeldDeletion) -> BulkItemOutcome {
     }
 }
 
+fn bulk_outcome_cancel(outcome: HoldCancellation) -> BulkItemOutcome {
+    match outcome {
+        HoldCancellation::Cancelled(_) => BulkItemOutcome::Done,
+        HoldCancellation::NotFound => skipped("NotFound", "no message with this id"),
+        HoldCancellation::Incoming => skipped("MessageNotOutgoing", NOT_OUTGOING_MESSAGE),
+        HoldCancellation::NotHeld { status } => {
+            skipped("MessageNotHeld", not_held_message(&status))
+        }
+    }
+}
+
 /// Apply `action` to one message. Every message is its own transaction, so
 /// one that fails does not undo the others.
 async fn apply_bulk_action(
@@ -1262,6 +1437,10 @@ async fn apply_bulk_action(
             .delete_held_message(server_id, id)
             .await
             .map(bulk_outcome_delete),
+        BulkAction::Cancel => store
+            .cancel_held_message(server_id, id)
+            .await
+            .map(bulk_outcome_cancel),
     };
     outcome.unwrap_or_else(|error| skipped("InternalServerError", error.to_string()))
 }
@@ -1286,7 +1465,7 @@ fn bulk_validation_error(start: &RequestStart, message: &str) -> Response {
     .into_response()
 }
 
-/// `POST /api/v2/server/messages/bulk`: retry, release or delete many
+/// `POST /api/v2/server/messages/bulk`: retry, release, delete or cancel many
 /// outgoing messages at once. The body names an `action` and either `ids`
 /// (at most 500) or a `filter` with a `status` the action applies to; a
 /// filter request acts on at most `limit` (default and cap 500) matching
@@ -1304,7 +1483,10 @@ async fn messages_bulk(
         None => return storage_unconfigured(&start.0),
     };
     let Some(action) = body.action.as_deref().and_then(BulkAction::parse) else {
-        return bulk_validation_error(&start.0, "action must be one of retry, release, delete");
+        return bulk_validation_error(
+            &start.0,
+            "action must be one of retry, release, delete, cancel",
+        );
     };
 
     let (ids, more) = match (body.ids, body.filter) {
@@ -4444,6 +4626,7 @@ pub fn build_server_router(state: Arc<ApiState>) -> Router {
         .route("/messages/{id}/deliveries", get(message_deliveries))
         .route("/messages/{id}/retry", post(message_retry))
         .route("/messages/{id}/release", post(message_release))
+        .route("/messages/{id}/cancel", post(message_cancel))
         .route("/messages/{id}/opens", get(message_opens))
         .route("/messages/{id}/clicks", get(message_clicks))
         .route("/messages/{id}/raw", get(message_raw))

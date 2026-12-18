@@ -707,6 +707,86 @@ async fn key_scope_allows(
     Ok(server.id == scoped_server_id)
 }
 
+fn missing_admin_credentials(start: Option<&RequestStart>) -> Response {
+    render_error(
+        start,
+        StatusCode::UNAUTHORIZED,
+        "Unauthorized",
+        "Missing X-Admin-API-Key header or Authorization: Bearer session token",
+    )
+    .into_response()
+}
+
+/// The signed-in user of an `Authorization: Bearer` session token. `None`
+/// when the request carries no bearer token; an unknown or expired token
+/// answers 401. A valid session is extended (sliding expiry). Shared by the
+/// admin API and the session access to the server API.
+pub(crate) async fn session_user(
+    state: &ApiState,
+    auth_store: &Arc<dyn camelmailer_core::AuthStore>,
+    headers: &axum::http::HeaderMap,
+    start: Option<&RequestStart>,
+) -> Result<Option<camelmailer_core::User>, Response> {
+    let Some(token) = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+    else {
+        return Ok(None);
+    };
+    let token_hash = camelmailer_core::auth::hash_token(&token);
+    let now = chrono::Utc::now();
+    let session = auth_store
+        .session_with_user(&token_hash)
+        .await
+        .map_err(|error| render_store_error(start, error).into_response())?;
+    let Some((session, user)) = session.filter(|(session, _)| session.expires_at > now) else {
+        return Err(render_error(
+            start,
+            StatusCode::UNAUTHORIZED,
+            "Unauthorized",
+            "The session token is invalid or has expired",
+        )
+        .into_response());
+    };
+    let _ = auth_store
+        .touch_session(
+            session.id,
+            now,
+            now + chrono::Duration::days(state.config.auth.session_timeout_days as i64),
+        )
+        .await;
+    Ok(Some(user))
+}
+
+/// Org-wide two-factor enforcement for a session principal: an
+/// organization that requires two-factor answers 403 `TwoFactorEnforced`
+/// to a user without it, global admins included.
+pub(crate) async fn two_factor_gate(
+    auth_store: &Arc<dyn camelmailer_core::AuthStore>,
+    organization: &Organization,
+    user: &camelmailer_core::User,
+    start: Option<&RequestStart>,
+) -> Result<(), Response> {
+    if !organization.require_two_factor {
+        return Ok(());
+    }
+    match auth_store.user_has_two_factor(user.id).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(render_error(
+            start,
+            StatusCode::FORBIDDEN,
+            "TwoFactorEnforced",
+            "This organization requires two-factor authentication. \
+             Enable two-factor authentication on your account to continue.",
+        )
+        .into_response()),
+        Err(error) => Err(render_store_error(start, error).into_response()),
+    }
+}
+
 async fn auth_middleware(
     State(state): State<Arc<ApiState>>,
     mut request: Request,
@@ -753,44 +833,14 @@ async fn auth_middleware(
     }
 
     // 2. user session (Bearer), when accounts are enabled
-    let bearer = request
-        .headers()
-        .get("authorization")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .map(|token| token.trim().to_string())
-        .filter(|token| !token.is_empty());
-    let (Some(token), Some(auth_store)) = (bearer, state.auth_store.clone()) else {
-        return render_error(
-            start.as_ref(),
-            StatusCode::UNAUTHORIZED,
-            "Unauthorized",
-            "Missing X-Admin-API-Key header or Authorization: Bearer session token",
-        )
-        .into_response();
+    let Some(auth_store) = state.auth_store.clone() else {
+        return missing_admin_credentials(start.as_ref());
     };
-    let token_hash = camelmailer_core::auth::hash_token(&token);
-    let now = chrono::Utc::now();
-    let session = match auth_store.session_with_user(&token_hash).await {
-        Ok(session) => session,
-        Err(error) => return render_store_error(start.as_ref(), error).into_response(),
+    let user = match session_user(&state, &auth_store, request.headers(), start.as_ref()).await {
+        Ok(Some(user)) => user,
+        Ok(None) => return missing_admin_credentials(start.as_ref()),
+        Err(response) => return response,
     };
-    let Some((session, user)) = session.filter(|(session, _)| session.expires_at > now) else {
-        return render_error(
-            start.as_ref(),
-            StatusCode::UNAUTHORIZED,
-            "Unauthorized",
-            "The session token is invalid or has expired",
-        )
-        .into_response();
-    };
-    let _ = auth_store
-        .touch_session(
-            session.id,
-            now,
-            now + chrono::Duration::days(state.config.auth.session_timeout_days as i64),
-        )
-        .await;
 
     // 3. RBAC for user principals
     // Inside the nested router the URI is already stripped of the
@@ -886,21 +936,10 @@ async fn auth_middleware(
     // including global admins (no backdoor). Admin API keys returned
     // earlier and are unaffected; non-members already got their 404 above.
     if let Some(organization) = &organization {
-        if organization.require_two_factor {
-            match auth_store.user_has_two_factor(user.id).await {
-                Ok(true) => {}
-                Ok(false) => {
-                    return render_error(
-                        start.as_ref(),
-                        StatusCode::FORBIDDEN,
-                        "TwoFactorEnforced",
-                        "This organization requires two-factor authentication. \
-                         Enable two-factor authentication on your account to continue.",
-                    )
-                    .into_response();
-                }
-                Err(error) => return render_store_error(start.as_ref(), error).into_response(),
-            }
+        if let Err(response) =
+            two_factor_gate(&auth_store, organization, &user, start.as_ref()).await
+        {
+            return response;
         }
     }
 

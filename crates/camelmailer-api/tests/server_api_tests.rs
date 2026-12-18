@@ -1724,6 +1724,126 @@ async fn bulk_filters_work_through_matching_messages_in_pages() {
 }
 
 #[tokio::test]
+async fn a_held_message_hold_is_cancelled_and_stays_in_history() {
+    let (app, token, token_b, store) = build_two_with_domains().await;
+    let held = seed_outgoing(&app, &token, &store, 1, "Held").await[0];
+    let cancel = |id: i64| format!("/api/v2/server/messages/{id}/cancel");
+
+    let (code, _) = post_json(&app, &cancel(held), &token_b, json!({})).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+
+    let (code, body) = post_json(&app, &cancel(held), &token, json!({})).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["hold_cancelled"], true);
+    assert_eq!(body["data"]["message"]["status"], "HoldCancelled");
+
+    // it stays in the history with a HoldCancelled delivery entry
+    let (code, body) = request(
+        &app,
+        &format!("/api/v2/server/messages/{held}"),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK);
+    assert_eq!(body["data"]["message"]["status"], "HoldCancelled");
+    let (_, body) = request(
+        &app,
+        &format!("/api/v2/server/messages/{held}/deliveries"),
+        Some(&token),
+    )
+    .await;
+    let deliveries = body["data"]["deliveries"].as_array().unwrap();
+    assert_eq!(deliveries.last().unwrap()["status"], "HoldCancelled");
+    let (_, body) = request(
+        &app,
+        "/api/v2/server/messages?status=HoldCancelled",
+        Some(&token),
+    )
+    .await;
+    assert_eq!(body["data"]["messages"][0]["id"], held);
+
+    // final: cancel, release and delete answer MessageNotHeld, retry refuses
+    let (code, body) = post_json(&app, &cancel(held), &token, json!({})).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "MessageNotHeld");
+    let (code, body) = post_json(
+        &app,
+        &format!("/api/v2/server/messages/{held}/release"),
+        &token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "MessageNotHeld");
+    let (code, body) = json_request(
+        &app,
+        "DELETE",
+        &format!("/api/v2/server/messages/{held}"),
+        &token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "MessageNotHeld");
+    let (code, _) = post_json(
+        &app,
+        &format!("/api/v2/server/messages/{held}/retry"),
+        &token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+
+    // an incoming message is handled in the inbound queue
+    let server_id = store
+        .server_for_api_token(&token)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let incoming = seed_incoming(&store, server_id, "support@alpha.example", "Ticket");
+    store.set_message_status(incoming, "Held");
+    let (code, body) = post_json(&app, &cancel(incoming), &token, json!({})).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "MessageNotOutgoing");
+}
+
+#[tokio::test]
+async fn bulk_cancel_works_by_ids_and_by_the_held_filter() {
+    let (app, token, _, store) = build_two_with_domains().await;
+    let held = seed_outgoing(&app, &token, &store, 3, "Held").await;
+    let sent = seed_outgoing(&app, &token, &store, 1, "Sent").await[0];
+
+    let (code, body) = post_json(
+        &app,
+        "/api/v2/server/messages/bulk",
+        &token,
+        json!({ "action": "cancel", "ids": [held[0], sent] }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["action"], "cancel");
+    assert_eq!(body["data"]["done"], 1);
+    assert_eq!(body["data"]["skipped"], 1);
+    assert_eq!(body["data"]["results"][1]["reason"], "MessageNotHeld");
+
+    let (code, body) = post_json(
+        &app,
+        "/api/v2/server/messages/bulk",
+        &token,
+        json!({ "action": "cancel", "filter": { "status": "Held" } }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["done"], 2);
+    assert_eq!(body["data"]["more"], false);
+    for id in held {
+        let (_, body) = request(&app, &format!("/api/v2/server/messages/{id}"), Some(&token)).await;
+        assert_eq!(body["data"]["message"]["status"], "HoldCancelled");
+    }
+}
+
+#[tokio::test]
 async fn bulk_requests_are_validated() {
     let (app, token, _, _) = build_two_with_domains().await;
     let too_many: Vec<i64> = (1..=501).collect();
@@ -1736,6 +1856,7 @@ async fn bulk_requests_are_validated() {
         json!({ "action": "retry", "ids": [1], "filter": { "status": "SoftFail" } }),
         json!({ "action": "release", "filter": { "status": "SoftFail" } }),
         json!({ "action": "delete", "filter": {} }),
+        json!({ "action": "cancel", "filter": { "status": "HoldCancelled" } }),
         json!({ "action": "retry", "filter": { "status": "SoftFail" }, "limit": 0 }),
         json!({ "action": "retry", "filter": { "status": "SoftFail" }, "limit": 501 }),
     ] {

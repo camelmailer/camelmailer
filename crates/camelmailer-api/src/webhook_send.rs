@@ -106,6 +106,7 @@ fn sample_details(event: &str) -> &'static str {
         "MessageDelayed" => "421 4.7.0 try again later (attempt 2 of 18)",
         "MessageDeliveryFailed" => "550 5.1.1 recipient address rejected: user unknown",
         "MessageHeld" => "Message held for manual review (spam score above threshold)",
+        "MessageHoldCancelled" => camelmailer_core::HOLD_CANCELLED_DETAILS,
         _ => "Test delivery",
     }
 }

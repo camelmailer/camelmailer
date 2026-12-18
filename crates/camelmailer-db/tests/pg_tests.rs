@@ -7,11 +7,12 @@
 //! parallel without interfering.
 
 use camelmailer_core::{
-    AdminStore, CredentialType, DomainOwner, HeldDeletion, IdempotencyRequest, ImportClick,
-    ImportDelivery, ImportEvent, ImportMessage, MessageFilter, MessageScope, NewOrgEmailDomain,
-    NewOrgSsoConnection, NewOrganization, NewRoute, NewServer, NewWebhook, OrgSsoConnectionUpdate,
-    OrgSsoStore, OutboundRelease, OutboundRetry, QueuedMessage, Role, RouteMode, SendPlanItem,
-    ServerMode, ServerStore, SsoKind, Store, StoreSendOutcome, TrackingStore, TrackingTarget,
+    AdminStore, CredentialType, DomainOwner, HeldDeletion, HoldCancellation, IdempotencyRequest,
+    ImportClick, ImportDelivery, ImportEvent, ImportMessage, MessageFilter, MessageScope,
+    NewOrgEmailDomain, NewOrgSsoConnection, NewOrganization, NewRoute, NewServer, NewWebhook,
+    OrgSsoConnectionUpdate, OrgSsoStore, OutboundRelease, OutboundRetry, QueuedMessage, Role,
+    RouteMode, SendPlanItem, ServerMode, ServerStore, SsoKind, Store, StoreSendOutcome,
+    TrackingStore, TrackingTarget,
 };
 use camelmailer_db::{PgMessageSink, PgStore};
 use rand::RngExt;
@@ -8681,4 +8682,148 @@ async fn placement_rounds_tests_and_signals() {
     assert_eq!(history.len(), 2);
     let summary = store.latest_feedback_snapshots("placement").await.unwrap();
     assert_eq!(summary.len(), 1, "one row per provider and IP");
+}
+
+#[tokio::test]
+async fn cancelling_a_hold_keeps_the_message_records_it_and_queues_the_webhook() {
+    let base = require_db!();
+    let pool = test_pool(&base).await;
+    let f = fixtures(pool.clone()).await;
+    let sink = PgMessageSink::new(f.store.clone());
+    for (name, events) in [
+        ("cancelled", vec!["MessageHoldCancelled".to_string()]),
+        ("sent-only", vec!["MessageSent".to_string()]),
+    ] {
+        f.store
+            .create_webhook(camelmailer_core::NewWebhook {
+                server_id: f.server.id,
+                name: name.into(),
+                url: format!("https://hooks.example/{name}"),
+                all_events: false,
+                sign: false,
+                events,
+                headers: Default::default(),
+            })
+            .await
+            .unwrap();
+    }
+    let mut outgoing = message_for(f.server.id, "rainer@dest.example");
+    outgoing.scope = MessageScope::Outgoing;
+    let held = sink.insert_message(&outgoing).await.unwrap();
+    let sent = sink.insert_message(&outgoing).await.unwrap();
+    // a queue row left over from an older worker's hold is removed
+    set_message(&pool, f.server.id, held, "status = 'Held', held = TRUE").await;
+    set_message(&pool, f.server.id, sent, "status = 'Sent'").await;
+    assert!(queue_row(&pool, held).await.is_some());
+
+    let other = f
+        .store
+        .create_server(NewServer {
+            organization_id: f.organization.id,
+            name: "Other".into(),
+            permalink: "other-cancel".into(),
+            mode: ServerMode::Live,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        f.store.cancel_held_message(other.id, held).await.unwrap(),
+        HoldCancellation::NotFound
+    );
+    assert_eq!(
+        f.store
+            .cancel_held_message(f.server.id, sent)
+            .await
+            .unwrap(),
+        HoldCancellation::NotHeld {
+            status: "Sent".into()
+        }
+    );
+
+    let HoldCancellation::Cancelled(record) = f
+        .store
+        .cancel_held_message(f.server.id, held)
+        .await
+        .unwrap()
+    else {
+        panic!("a held message must be cancelled");
+    };
+    assert_eq!(record.status, "HoldCancelled");
+    assert!(!record.held);
+    assert_eq!(queue_row(&pool, held).await, None);
+    let deliveries = ServerStore::deliveries(&f.store, f.server.id, held)
+        .await
+        .unwrap();
+    let last = deliveries.last().unwrap();
+    assert_eq!(last.status, "HoldCancelled");
+    assert_eq!(
+        last.details.as_deref(),
+        Some(camelmailer_core::HOLD_CANCELLED_DETAILS)
+    );
+    // still in the history, with its content
+    let stored = ServerStore::message(&f.store, f.server.id, held)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, "HoldCancelled");
+
+    // only the subscribed webhook gets a request
+    let requests = sqlx::query("SELECT event, url, payload FROM webhook_requests")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.get::<String, _>("event"), "MessageHoldCancelled");
+    assert_eq!(
+        request.get::<String, _>("url"),
+        "https://hooks.example/cancelled"
+    );
+    let payload: serde_json::Value =
+        serde_json::from_str(&request.get::<String, _>("payload")).unwrap();
+    assert_eq!(payload["payload"]["message"]["id"], held);
+    assert_eq!(
+        payload["payload"]["details"],
+        camelmailer_core::HOLD_CANCELLED_DETAILS
+    );
+
+    // final: neither cancelled again, released, deleted nor retried
+    let not_held = || "HoldCancelled".to_string();
+    assert_eq!(
+        f.store
+            .cancel_held_message(f.server.id, held)
+            .await
+            .unwrap(),
+        HoldCancellation::NotHeld { status: not_held() }
+    );
+    assert_eq!(
+        f.store
+            .release_held_message(f.server.id, held)
+            .await
+            .unwrap(),
+        OutboundRelease::NotHeld { status: not_held() }
+    );
+    assert_eq!(
+        f.store
+            .delete_held_message(f.server.id, held)
+            .await
+            .unwrap(),
+        HeldDeletion::NotHeld { status: not_held() }
+    );
+    assert!(matches!(
+        f.store
+            .retry_outbound_message(f.server.id, held)
+            .await
+            .unwrap(),
+        OutboundRetry::NotRetryable { .. }
+    ));
+
+    // the cancelled message is listed by its status
+    assert_eq!(
+        f.store
+            .outgoing_message_ids(f.server.id, "HoldCancelled", 0, 10)
+            .await
+            .unwrap(),
+        vec![held]
+    );
 }
