@@ -427,7 +427,7 @@ async fn outgoing_messages_are_delivered_via_the_relay_and_webhooked() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delivery_webhooks_carry_the_message_id_header_and_tag() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
     let hook = mock_http(axum::http::StatusCode::OK).await;
