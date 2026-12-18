@@ -1759,7 +1759,7 @@ async fn suppressed_recipients_hold_the_message() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_released_message_is_delivered_despite_the_suppression() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
 

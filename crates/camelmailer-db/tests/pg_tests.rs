@@ -7605,7 +7605,7 @@ async fn queue_row_manual(pool: &PgPool, message_id: i64) -> Option<bool> {
 #[tokio::test]
 async fn a_held_message_is_released_as_a_manual_queue_row() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let sink = PgMessageSink::new(f.store.clone());
     let mut outgoing = message_for(f.server.id, "rainer@dest.example");
@@ -7693,7 +7693,7 @@ async fn a_held_message_is_released_as_a_manual_queue_row() {
 #[tokio::test]
 async fn deleting_a_held_message_removes_what_retention_would() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let sink = PgMessageSink::new(f.store.clone());
     let mut outgoing = message_for(f.server.id, "rainer@dest.example");
@@ -7787,7 +7787,7 @@ async fn deleting_a_held_message_removes_what_retention_would() {
 #[tokio::test]
 async fn outgoing_ids_by_status_page_by_id_inside_the_tenant() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let sink = PgMessageSink::new(f.store.clone());
     let mut outgoing = message_for(f.server.id, "rainer@dest.example");
