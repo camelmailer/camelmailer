@@ -3792,3 +3792,117 @@ async fn batches_reserve_quota_per_accepted_entry_and_replay_at_the_limit() {
         }
     }
 }
+
+#[tokio::test]
+async fn message_lists_accept_a_time_window() {
+    let (app, token, token_b, store) = build_two_with_domains().await;
+    let old = send_one(
+        &app,
+        &token,
+        "news@alpha.example",
+        "jane@dest.example",
+        "Old",
+        "t",
+    )
+    .await;
+    let new = send_one(
+        &app,
+        &token,
+        "news@alpha.example",
+        "Jane@dest.example",
+        "New",
+        "t",
+    )
+    .await;
+    let now = chrono::Utc::now();
+    store.set_message_created_at(old, now - chrono::Duration::days(40));
+    store.set_message_created_at(new, now - chrono::Duration::hours(1));
+    store.set_message_status(old, "Bounced");
+    store.set_message_status(new, "Bounced");
+    let stamp = |at: chrono::DateTime<chrono::Utc>| at.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let from = stamp(now - chrono::Duration::days(30));
+    let to = stamp(now);
+
+    let ids = |body: &serde_json::Value, key: &str| {
+        body["data"][key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_i64().unwrap())
+            .collect::<Vec<_>>()
+    };
+
+    // no window: both
+    let (_, body) = request(
+        &app,
+        "/api/v2/server/messages?rcpt_to=jane%40dest.example",
+        Some(&token),
+    )
+    .await;
+    assert_eq!(body["data"]["pagination"]["total"], 2);
+
+    // from and to: only the recent message, and the total follows
+    let (status, body) = request(
+        &app,
+        &format!("/api/v2/server/messages?rcpt_to=jane%40dest.example&from={from}&to={to}"),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ids(&body, "messages"), vec![new]);
+    assert_eq!(body["data"]["pagination"]["total"], 1);
+
+    // only an upper bound
+    let (_, body) = request(
+        &app,
+        &format!("/api/v2/server/messages?to={from}"),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(ids(&body, "messages"), vec![old]);
+
+    // an empty value is no bound
+    let (_, body) = request(&app, "/api/v2/server/messages?from=&to=", Some(&token)).await;
+    assert_eq!(body["data"]["pagination"]["total"], 2);
+
+    // bounces share the window
+    let (status, body) = request(
+        &app,
+        &format!("/api/v2/server/bounces?from={from}"),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(ids(&body, "bounces"), vec![new]);
+
+    // another tenant sees nothing in the same window
+    let (_, body) = request(
+        &app,
+        &format!("/api/v2/server/messages?from={from}"),
+        Some(&token_b),
+    )
+    .await;
+    assert_eq!(body["data"]["pagination"]["total"], 0);
+}
+
+#[tokio::test]
+async fn message_lists_reject_a_bad_time_window() {
+    let (app, token, _, _) = build_two_with_domains().await;
+    for path in ["messages", "bounces", "inbound"] {
+        for query in [
+            "from=yesterday",
+            "to=2026-13-01T00:00:00Z",
+            "from=2026-06-01",
+            "from=2026-06-01T00:00:00Z&to=2026-05-01T00:00:00Z",
+        ] {
+            let (status, body) = request(
+                &app,
+                &format!("/api/v2/server/{path}?{query}"),
+                Some(&token),
+            )
+            .await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{path}?{query}");
+            assert_eq!(body["error"]["code"], "ValidationError", "{path}?{query}");
+        }
+    }
+}

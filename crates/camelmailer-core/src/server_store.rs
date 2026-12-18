@@ -55,6 +55,10 @@ pub struct MessageFilter {
     pub stream_id: Option<Id>,
     /// Restrict to messages produced by one broadcast campaign.
     pub campaign_id: Option<Id>,
+    /// Only messages created at or after this instant.
+    pub from: Option<chrono::DateTime<chrono::Utc>>,
+    /// Only messages created at or before this instant.
+    pub to: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 /// Fields for creating a message stream.
@@ -2107,6 +2111,48 @@ mod tests {
             offset: 0,
             limit: 100,
         }
+    }
+
+    #[tokio::test]
+    async fn messages_filter_by_recipient_and_time_window() {
+        let store = MemoryStore::new();
+        let now = Utc::now();
+        let recent = store.insert_message_record(to(1, "Jane@x.example")).id;
+        let older = store.insert_message_record(to(1, "jane@x.example")).id;
+        let theirs = store.insert_message_record(to(2, "jane@x.example")).id;
+        store.set_message_created_at(recent, now - Duration::hours(1));
+        store.set_message_created_at(older, now - Duration::days(10));
+        store.set_message_created_at(theirs, now - Duration::hours(1));
+
+        let ids = |records: Vec<crate::message::MessageRecord>| {
+            records.into_iter().map(|m| m.id).collect::<Vec<_>>()
+        };
+        let filter = |from: Option<i64>, to: Option<i64>| MessageFilter {
+            rcpt_to: Some("JANE@x.example".into()),
+            from: from.map(|h| now - Duration::hours(h)),
+            to: to.map(|h| now - Duration::hours(h)),
+            ..Default::default()
+        };
+        let all = ServerStore::messages(&store, 1, &filter(None, None))
+            .await
+            .unwrap();
+        assert_eq!(ids(all), vec![older, recent]);
+        let list = |f: MessageFilter| store.messages_filtered(1, &f);
+        assert_eq!(ids(list(filter(Some(24), None))), vec![recent]);
+        assert_eq!(ids(list(filter(None, Some(24)))), vec![older]);
+        assert_eq!(ids(list(filter(Some(24), Some(2)))), Vec::<i64>::new());
+        // both bounds are inclusive
+        let exact = MessageFilter {
+            from: Some(now - Duration::hours(1)),
+            to: Some(now - Duration::hours(1)),
+            ..Default::default()
+        };
+        assert_eq!(ids(list(exact)), vec![recent]);
+        // tenant scoping
+        let other = ServerStore::messages(&store, 2, &filter(Some(24), None))
+            .await
+            .unwrap();
+        assert_eq!(ids(other), vec![theirs]);
     }
 
     #[tokio::test]

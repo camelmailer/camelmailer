@@ -104,6 +104,13 @@ async fn sweep_stale_test_databases(base: &str) {
 
 /// Create a unique throwaway database and run migrations on it.
 async fn test_pool_with_connections(base: &str, max_connections: u32) -> PgPool {
+    let pool = empty_test_pool(base, max_connections).await;
+    camelmailer_db::migrate(&pool).await.unwrap();
+    pool
+}
+
+/// Create a unique throwaway database without running any migration.
+async fn empty_test_pool(base: &str, max_connections: u32) -> PgPool {
     sweep_stale_test_databases(base).await;
     let name: String = {
         let mut rng = rand::rng();
@@ -126,11 +133,9 @@ async fn test_pool_with_connections(base: &str, max_connections: u32) -> PgPool 
         let position = base.rfind('/').unwrap();
         format!("{}/{}", &base[..position], db_name)
     };
-    let pool = camelmailer_db::connect(&db_url, max_connections)
+    camelmailer_db::connect(&db_url, max_connections)
         .await
-        .unwrap();
-    camelmailer_db::migrate(&pool).await.unwrap();
-    pool
+        .unwrap()
 }
 
 async fn test_pool(base: &str) -> PgPool {
@@ -8648,4 +8653,231 @@ async fn recipients_aggregate_matches_the_memory_store_and_is_tenant_scoped() {
         .await
         .unwrap();
     assert_eq!(listed.len(), 2);
+}
+
+// ------------------------------------------- rcpt_to_lower (migration 0058)
+
+/// Migration 0058 fills `rcpt_to_lower` for the messages already stored
+/// when it runs, and every later insert or address change keeps it in step.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn migration_0058_fills_rcpt_to_lower_for_old_and_new_rows() {
+    let base = require_db!();
+    let pool = empty_test_pool(&base, 2).await;
+
+    // Migrate to just before 0058 from a copy of the migrations directory.
+    let source = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations");
+    let before = std::env::temp_dir().join(format!(
+        "cm_migrations_before_0058_{}_{}",
+        std::process::id(),
+        now_secs()
+    ));
+    std::fs::create_dir_all(&before).unwrap();
+    for entry in std::fs::read_dir(&source).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().to_string();
+        let version: u32 = name[..4].parse().unwrap();
+        if version < 58 {
+            std::fs::copy(&path, before.join(&name)).unwrap();
+        }
+    }
+    sqlx::migrate::Migrator::new(before.as_path())
+        .await
+        .unwrap()
+        .run(&pool)
+        .await
+        .unwrap();
+    std::fs::remove_dir_all(&before).unwrap();
+
+    let f = fixtures(pool.clone()).await;
+    let old = f
+        .store
+        .store_outgoing(message_for(f.server.id, "Mixed.Case@Example.COM"))
+        .await
+        .unwrap()
+        .id;
+
+    camelmailer_db::migrate(&pool).await.unwrap();
+
+    let lower_of = |id: i64| {
+        let pool = pool.clone();
+        let server_id = f.server.id;
+        async move {
+            let mut tx = pool.begin().await.unwrap();
+            sqlx::query("SELECT set_config('camelmailer.server_id', $1, true)")
+                .bind(server_id.to_string())
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            let value: String =
+                sqlx::query_scalar("SELECT rcpt_to_lower FROM messages WHERE id = $1")
+                    .bind(id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+            tx.commit().await.unwrap();
+            value
+        }
+    };
+    assert_eq!(lower_of(old).await, "mixed.case@example.com");
+
+    let new = f
+        .store
+        .store_outgoing(message_for(f.server.id, "New@Example.COM"))
+        .await
+        .unwrap()
+        .id;
+    assert_eq!(lower_of(new).await, "new@example.com");
+
+    // an UPDATE of rcpt_to recomputes the stored column
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('camelmailer.server_id', $1, true)")
+        .bind(f.server.id.to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE messages SET rcpt_to = 'Changed@Example.COM' WHERE id = $1")
+        .bind(new)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(lower_of(new).await, "changed@example.com");
+}
+
+/// The exact `rcpt_to` filter and the `from`/`to` window on the message
+/// lists, against Postgres: case-insensitive through the stored column,
+/// bounded by `created_at`, and scoped to the tenant by RLS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn message_lists_filter_by_recipient_and_window_within_the_tenant() {
+    use chrono::{Duration, DurationRound, Utc};
+
+    let base = require_db!();
+    let pool = test_pool(&base).await;
+    let f = fixtures(pool.clone()).await;
+    let other = f
+        .store
+        .create_server(NewServer {
+            organization_id: f.organization.id,
+            name: "Other".into(),
+            permalink: "other".into(),
+            mode: ServerMode::Live,
+        })
+        .await
+        .unwrap();
+    // Postgres keeps microseconds; whole seconds make the bounds exact
+    let now = Utc::now().duration_trunc(Duration::seconds(1)).unwrap();
+    let outgoing = |server_id, rcpt: &str| {
+        let mut message = message_for(server_id, rcpt);
+        message.scope = MessageScope::Outgoing;
+        message
+    };
+    let recent = f
+        .store
+        .store_outgoing(outgoing(f.server.id, "Jane@Example.com"))
+        .await
+        .unwrap()
+        .id;
+    let older = f
+        .store
+        .store_outgoing(outgoing(f.server.id, "jane@example.com"))
+        .await
+        .unwrap()
+        .id;
+    let bounced = f
+        .store
+        .store_outgoing(outgoing(f.server.id, "JANE@example.com"))
+        .await
+        .unwrap()
+        .id;
+    let inbound = f
+        .store
+        .store_outgoing(message_for(f.server.id, "jane@example.com"))
+        .await
+        .unwrap()
+        .id;
+    let theirs = f
+        .store
+        .store_outgoing(outgoing(other.id, "jane@example.com"))
+        .await
+        .unwrap()
+        .id;
+    set_status_and_age(&pool, f.server.id, recent, "Sent", now - Duration::hours(1)).await;
+    set_status_and_age(&pool, f.server.id, older, "Sent", now - Duration::days(10)).await;
+    set_status_and_age(
+        &pool,
+        f.server.id,
+        bounced,
+        "Bounced",
+        now - Duration::hours(2),
+    )
+    .await;
+    set_status_and_age(
+        &pool,
+        f.server.id,
+        inbound,
+        "Sent",
+        now - Duration::hours(3),
+    )
+    .await;
+    set_status_and_age(&pool, other.id, theirs, "Sent", now - Duration::hours(1)).await;
+
+    let ids = |records: Vec<camelmailer_core::MessageRecord>| {
+        records.into_iter().map(|m| m.id).collect::<Vec<_>>()
+    };
+    let filter = |from: Option<i64>, to: Option<i64>| MessageFilter {
+        rcpt_to: Some("jAnE@EXAMPLE.com".into()),
+        from: from.map(|h| now - Duration::hours(h)),
+        to: to.map(|h| now - Duration::hours(h)),
+        ..Default::default()
+    };
+
+    // no window: every message of this tenant to the address, newest id first
+    let all = f
+        .store
+        .messages(f.server.id, &filter(None, None))
+        .await
+        .unwrap();
+    assert_eq!(ids(all), vec![inbound, bounced, older, recent]);
+    // the last day
+    let day = f
+        .store
+        .messages(f.server.id, &filter(Some(24), None))
+        .await
+        .unwrap();
+    assert_eq!(ids(day), vec![inbound, bounced, recent]);
+    // both ends inclusive of the range between them
+    let mid = f
+        .store
+        .messages(f.server.id, &filter(Some(24), Some(2)))
+        .await
+        .unwrap();
+    assert_eq!(ids(mid), vec![inbound, bounced]);
+    // only an upper bound
+    let before = f
+        .store
+        .messages(f.server.id, &filter(None, Some(24)))
+        .await
+        .unwrap();
+    assert_eq!(ids(before), vec![older]);
+    // bounces and inbound share the filter
+    let bounces = f
+        .store
+        .bounces(f.server.id, &filter(Some(24), None))
+        .await
+        .unwrap();
+    assert_eq!(ids(bounces), vec![bounced]);
+    let incoming = f
+        .store
+        .inbound_messages(f.server.id, &filter(Some(24), None))
+        .await
+        .unwrap();
+    assert_eq!(ids(incoming), vec![inbound]);
+
+    // RLS: the other tenant only ever sees its own message
+    let theirs_listed = f
+        .store
+        .messages(other.id, &filter(Some(24), None))
+        .await
+        .unwrap();
+    assert_eq!(ids(theirs_listed), vec![theirs]);
 }

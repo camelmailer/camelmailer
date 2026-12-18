@@ -55,7 +55,7 @@ send your first message in about five minutes, then read
 
 | Page | What it covers |
 |---|---|
-| [High availability](high-availability.md) | Several nodes behind a load balancer: PROXY protocol, worker leases, heartbeats and graceful shutdown, which processes may run more than once, the DNS model, failure modes and rollback |
+| [High availability](high-availability.md) | Several nodes behind a load balancer: PROXY protocol, worker leases, heartbeats and graceful shutdown, which processes may run more than once, the DNS model, migrations that lock a table, failure modes and rollback |
 | [Infrastructure dashboard](infrastructure-dashboard.md) | Topology, DNS checks with the exact records to set, the add server / add IP wizard, IP metrics and warm-up, provider feedback |
 | [Administration and abuse monitoring](administration.md) | The instance overview, per-organization traffic, the flags worth watching, suspending a server, and deleting a tenant |
 

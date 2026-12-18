@@ -904,6 +904,48 @@ struct MessageListParams {
     stream: Option<String>,
     /// Restrict to messages produced by one broadcast campaign (by id).
     campaign_id: Option<i64>,
+    /// Only messages created at or after this RFC 3339 instant.
+    from: Option<String>,
+    /// Only messages created at or before this RFC 3339 instant.
+    to: Option<String>,
+}
+
+type Instant = chrono::DateTime<chrono::Utc>;
+
+/// Parse the optional `from`/`to` bounds of a message list. Each accepts
+/// what `/stats` and `/recipients` accept (an RFC 3339 timestamp); an empty
+/// value means no bound. A value that does not parse, or a `from` after
+/// `to`, is a 422 `ValidationError`.
+fn message_window(
+    params: &MessageListParams,
+    start: &RequestStart,
+) -> Result<(Option<Instant>, Option<Instant>), Response> {
+    let parse = |name: &str, value: &Option<String>| -> Result<Option<Instant>, Response> {
+        match value.as_deref().filter(|s| !s.is_empty()) {
+            None => Ok(None),
+            Some(raw) => raw.parse::<Instant>().map(Some).map_err(|_| {
+                message_window_error(start, &format!("{name} must be an RFC 3339 timestamp"))
+            }),
+        }
+    };
+    let from = parse("from", &params.from)?;
+    let to = parse("to", &params.to)?;
+    if let (Some(from), Some(to)) = (from, to) {
+        if from > to {
+            return Err(message_window_error(start, "from must not be after to"));
+        }
+    }
+    Ok((from, to))
+}
+
+fn message_window_error(start: &RequestStart, message: &str) -> Response {
+    render_error(
+        Some(start),
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "ValidationError",
+        message,
+    )
+    .into_response()
 }
 
 /// Resolve an optional `?stream=` permalink to a stream id. `Ok(None)` means
@@ -964,6 +1006,10 @@ async fn messages_index(
         Ok(stream_id) => stream_id,
         Err(response) => return response,
     };
+    let (from, to) = match message_window(&params, &start.0) {
+        Ok(window) => window,
+        Err(response) => return response,
+    };
     let filter = MessageFilter {
         scope: params.scope.filter(|s| !s.is_empty()),
         status: params.status.filter(|s| !s.is_empty()),
@@ -972,6 +1018,8 @@ async fn messages_index(
         rcpt_to: params.rcpt_to.filter(|s| !s.is_empty()),
         stream_id,
         campaign_id: params.campaign_id.map(|id| id as camelmailer_core::Id),
+        from,
+        to,
     };
     let messages = match store.messages(server.0.id, &filter).await {
         Ok(messages) => messages,
@@ -1397,6 +1445,10 @@ async fn bounces_index(
         Some(store) => store,
         None => return storage_unconfigured(&start.0),
     };
+    let (from, to) = match message_window(&params, &start.0) {
+        Ok(window) => window,
+        Err(response) => return response,
+    };
     let filter = MessageFilter {
         scope: params.scope.filter(|s| !s.is_empty()),
         status: params.status.filter(|s| !s.is_empty()),
@@ -1405,6 +1457,8 @@ async fn bounces_index(
         rcpt_to: params.rcpt_to.filter(|s| !s.is_empty()),
         stream_id: None,
         campaign_id: None,
+        from,
+        to,
     };
     let bounces = match store.bounces(server.0.id, &filter).await {
         Ok(bounces) => bounces,
@@ -1667,6 +1721,10 @@ async fn inbound_index(
         Ok(stream_id) => stream_id,
         Err(response) => return response,
     };
+    let (from, to) = match message_window(&params, &start.0) {
+        Ok(window) => window,
+        Err(response) => return response,
+    };
     let filter = MessageFilter {
         scope: None, // forced to incoming by the store
         status: params.status.filter(|s| !s.is_empty()),
@@ -1675,6 +1733,8 @@ async fn inbound_index(
         rcpt_to: params.rcpt_to.filter(|s| !s.is_empty()),
         stream_id,
         campaign_id: None,
+        from,
+        to,
     };
     let messages = match store.inbound_messages(server.0.id, &filter).await {
         Ok(messages) => messages,

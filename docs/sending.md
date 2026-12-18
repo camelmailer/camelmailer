@@ -503,6 +503,23 @@ curl -s "$API/api/v2/server/messages?scope=outgoing&rcpt_to=ada%40example.com&pa
 `rcpt_to` matches the whole address, case-insensitively. `query` stays a
 substring match on the subject and the recipient.
 
+The message list, the bounce list and the inbound list also take `from` and
+`to`, the same RFC 3339 timestamps as above, to narrow the list to messages
+created in that range. Both are optional and inclusive, and neither has a
+default or a maximum span. Pass the window of a recipient summary to list
+exactly the messages it counted:
+
+```bash
+curl -s "$API/api/v2/server/messages?scope=outgoing&rcpt_to=ada%40example.com&from=2026-11-01T00:00:00Z&to=2026-12-01T00:00:00Z" \
+  -H "X-Server-API-Key: $SERVER_KEY"
+```
+
+A value that is not an RFC 3339 timestamp, or a `from` after `to`, answers
+`422 ValidationError`. Encode a `+` in a time zone offset as `%2B`, or use
+`Z`.
+
 The Recipients page in the dashboard reads the same endpoint. It offers the
 last 24 hours, 7 days, 30 days (the default) or 90 days, and its export
-pages through the whole filtered result.
+pages through the whole filtered result. The recipient detail lists the
+messages to the address in the chosen range, so the history matches the
+counts above it.

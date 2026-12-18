@@ -60,6 +60,29 @@ export function recipientParams(q: RecipientQuery, now: Date): string {
   return `?${params.toString()}`
 }
 
+/// The query string (with a leading `?`) for one page of a recipient's
+/// message history in a range, via GET /api/v2/server/messages. It uses the
+/// same window as the recipient's counts, so pass the same `now` to both and
+/// the history matches the numbers above it.
+export function recipientMessagesParams(
+  address: string,
+  range: RecipientRange,
+  page: number,
+  perPage: number,
+  now: Date,
+): string {
+  const { from, to } = recipientWindow(range, now)
+  const params = new URLSearchParams({
+    scope: "outgoing",
+    rcpt_to: address,
+    from,
+    to,
+    page: String(page),
+    per_page: String(perPage),
+  })
+  return `?${params.toString()}`
+}
+
 /// Failed deliveries of a recipient: hard failures plus bounces.
 export function recipientFailed(r: Pick<Recipient, "hard_fail" | "bounced">): number {
   return r.hard_fail + r.bounced

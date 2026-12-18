@@ -249,6 +249,26 @@ change it.
 4. The topology view warns about mixed versions until every node runs the new
    one.
 
+## Upgrade notes
+
+Most migrations only add tables and columns and finish in moments. Some
+rewrite a large table, and while they run that table is locked: reads and
+writes on it wait until the migration commits. Plan these for a quiet
+moment. The time grows with the size of the table, so check it first:
+
+```sql
+SELECT pg_size_pretty(pg_total_relation_size('messages'));
+```
+
+| Version | Migration | What it locks | Measured |
+|---|---|---|---|
+| Unreleased | `0058_messages_rcpt_to_lower` adds a stored lower-case copy of the recipient address to `messages` and indexes it, for the Recipients view and the `rcpt_to` filter | `messages`, for the whole migration | about 60 seconds for one million messages (1.5 GB) on our test machine, so roughly 40 seconds per GB |
+
+While it runs, every request that stores or reads a message waits for the
+lock: API sends and message lists, SMTP intake and delivery stall and carry
+on once the migration has committed. A client with a short timeout may give
+up in the meantime and send again later.
+
 ## Failure modes
 
 | What fails | What happens | What to do |
