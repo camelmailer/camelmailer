@@ -7899,11 +7899,31 @@ async fn cluster_nodes_register_stop_prune_and_count_leases() {
     assert_eq!(leases[0].webhook_requests, 0);
     assert!(leases[0].oldest_lock_at.is_some());
 
+    // Stopped entries go after `stopped_hours`, the others after
+    // `unseen_days` without a heartbeat.
+    let mut stopped = node.clone();
+    stopped.instance_id = "worker-old".into();
+    f.store.register_node(&stopped).await.unwrap();
+    f.store
+        .mark_node_stopped("worker-old", "worker")
+        .await
+        .unwrap();
+    assert_eq!(f.store.prune_cluster_nodes(7, 24).await.unwrap(), 0);
+    sqlx::query(
+        "UPDATE cluster_nodes SET stopped_at = now() - interval '25 hours'
+         WHERE instance_id = 'worker-old'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(f.store.prune_cluster_nodes(7, 24).await.unwrap(), 1);
+    assert_eq!(f.store.list_cluster_nodes().await.unwrap().len(), 1);
+
     sqlx::query("UPDATE cluster_nodes SET last_seen_at = now() - interval '8 days'")
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(f.store.prune_cluster_nodes(7).await.unwrap(), 1);
+    assert_eq!(f.store.prune_cluster_nodes(7, 24).await.unwrap(), 1);
     assert!(f.store.list_cluster_nodes().await.unwrap().is_empty());
 }
 

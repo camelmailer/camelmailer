@@ -2002,11 +2002,18 @@ impl AdminStore for PgStore {
             .collect())
     }
 
-    async fn prune_cluster_nodes(&self, days: u32) -> Result<u64, StoreError> {
+    async fn prune_cluster_nodes(
+        &self,
+        unseen_days: u32,
+        stopped_hours: u32,
+    ) -> Result<u64, StoreError> {
         let done = sqlx::query(
-            "DELETE FROM cluster_nodes WHERE last_seen_at < now() - make_interval(days => $1)",
+            "DELETE FROM cluster_nodes
+             WHERE last_seen_at < now() - make_interval(days => $1)
+                OR stopped_at < now() - make_interval(hours => $2)",
         )
-        .bind(days as i32)
+        .bind(unseen_days as i32)
+        .bind(stopped_hours as i32)
         .execute(&self.pool)
         .await
         .map_err(Self::sqlx_error)?;
