@@ -279,7 +279,7 @@ Server API surface:
 | Self / probe | `GET /`, `GET /ping` |
 | Send | `POST /messages`, `POST /messages/batch` — builds MIME, authorises the From-domain, fans out one stored message per recipient; DKIM + tracking are applied by the worker at delivery time |
 | Send with template | `POST /messages/with_template`, `POST /messages/with_template/batch` |
-| Messages | `GET /messages` (filter: `scope/status/tag/stream/query`, paged), `GET /messages/{id}` (+ deliveries), `/deliveries`, `/opens`, `/clicks`, `/raw` (base64; 404 in privacy mode) |
+| Messages | `GET /messages` (filter: `scope/status/tag/stream/query`, paged), `GET /messages/{id}` (+ deliveries), `/deliveries`, `/opens`, `/clicks`, `/raw` (base64; 404 in privacy mode), `POST /messages/{id}/retry`, `POST /messages/{id}/release` and `DELETE /messages/{id}` (held mail), `POST /messages/bulk` |
 | Statistics | `GET /stats` (status + open/click counters, `?from/&to`), `GET /stats/deliveries` (outbound queue depth) |
 | Bounces | `GET /bounces`, `GET /bounces/{id}` |
 | Message streams | `GET/POST /streams`, `GET/PATCH /streams/{permalink}`, `POST /streams/{permalink}/archive` |

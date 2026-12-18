@@ -11,14 +11,14 @@ use crate::webhook_payload::{
 use async_trait::async_trait;
 use camelmailer_core::{
     auth, store, token, ActivityEvent, AdminApiKey, AdminStore, Campaign, CampaignStats,
-    CampaignUpdate, Credential, CredentialType, DeliveryRecord, Domain, DomainOwner, Id,
-    IdempotencyLookup, IdempotencyRequest, IpAddress, IpPool, MessageFilter, MessageRecord,
+    CampaignUpdate, Credential, CredentialType, DeliveryRecord, Domain, DomainOwner, HeldDeletion,
+    Id, IdempotencyLookup, IdempotencyRequest, IpAddress, IpPool, MessageFilter, MessageRecord,
     MessageScope, MessageSink, NewCampaign, NewCredential, NewIpAddress, NewOrganization, NewRoute,
-    NewSenderAddress, NewServer, NewSuppression, NewUser, NewWebhook, Organization, OutboundRetry,
-    QueueMessagesOutcome, QueuedMessage, ResolvedRoute, Route, RouteMode, SendOperationItem,
-    SendOperationResult, SendPlanItem, SenderAddress, Server, ServerMode, Store, StoreError,
-    StoreSendOutcome, StoredSendResult, Subscription, Suppression, TrackDomain, User, Webhook,
-    RETRYABLE_OUTBOUND_STATUSES,
+    NewSenderAddress, NewServer, NewSuppression, NewUser, NewWebhook, Organization,
+    OutboundRelease, OutboundRetry, QueueMessagesOutcome, QueuedMessage, ResolvedRoute, Route,
+    RouteMode, SendOperationItem, SendOperationResult, SendPlanItem, SenderAddress, Server,
+    ServerMode, Store, StoreError, StoreSendOutcome, StoredSendResult, Subscription, Suppression,
+    TrackDomain, User, Webhook, RETRYABLE_OUTBOUND_STATUSES,
 };
 use sqlx::postgres::PgRow;
 use sqlx::{PgPool, Postgres, QueryBuilder, Row, Transaction};
@@ -454,6 +454,35 @@ fn ip_address_from_row(row: &PgRow) -> IpAddress {
 
 /// Establish the tenant context on a transaction (`SET LOCAL`), scoping all
 /// RLS-protected tables (messages, suppressions) to one mail server.
+/// Put a stored outgoing message into the delivery queue with a fresh
+/// attempt count, as transactional or bulk mail and with the IP pool it
+/// would have been sent from. `manual` marks a release by a person.
+async fn enqueue_stored_outbound(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    server_id: Id,
+    message_id: i64,
+    manual: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO queued_messages (message_id, server_id, domain, bulk, source_pool_id, manual)
+         SELECT m.id, $2, coalesce(split_part(m.rcpt_to, '@', 2), ''), coalesce(
+             (SELECT stream_type = 'broadcast' FROM message_streams WHERE id = m.stream_id),
+             false),
+             COALESCE(
+                 (SELECT ip_pool_id FROM message_streams
+                  WHERE id = m.stream_id AND server_id = $2),
+                 (SELECT ip_pool_id FROM servers WHERE id = $2)),
+             $3
+         FROM messages m WHERE m.id = $1",
+    )
+    .bind(message_id)
+    .bind(server_id as i64)
+    .bind(manual)
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
+}
+
 pub(crate) async fn set_tenant_context(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     server_id: Id,
@@ -2623,6 +2652,54 @@ impl camelmailer_core::ServerStore for PgStore {
             .requeue_outbound(server_id, message_id)
             .await
             .map_err(|e| StoreError::Other(e.to_string()))
+    }
+
+    async fn release_held_message(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<OutboundRelease, StoreError> {
+        PgMessageSink::new(self.clone())
+            .release_held(server_id, message_id)
+            .await
+            .map_err(|e| StoreError::Other(e.to_string()))
+    }
+
+    async fn delete_held_message(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<HeldDeletion, StoreError> {
+        PgMessageSink::new(self.clone())
+            .delete_held(server_id, message_id)
+            .await
+            .map_err(|e| StoreError::Other(e.to_string()))
+    }
+
+    async fn outgoing_message_ids(
+        &self,
+        server_id: Id,
+        status: &str,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<i64>, StoreError> {
+        let mut tx = self.pool.begin().await.map_err(Self::sqlx_error)?;
+        set_tenant_context(&mut tx, server_id)
+            .await
+            .map_err(Self::sqlx_error)?;
+        let ids = sqlx::query_scalar::<_, i64>(
+            "SELECT id FROM messages
+             WHERE scope = 'outgoing' AND status = $1 AND id > $2
+             ORDER BY id LIMIT $3",
+        )
+        .bind(status)
+        .bind(after_id)
+        .bind(limit.max(0))
+        .fetch_all(&mut *tx)
+        .await
+        .map_err(Self::sqlx_error)?;
+        tx.commit().await.map_err(Self::sqlx_error)?;
+        Ok(ids)
     }
 
     async fn list_templates(
@@ -5583,21 +5660,7 @@ impl PgMessageSink {
             .fetch_one(&mut *tx)
             .await?;
         if !in_queue {
-            sqlx::query(
-                "INSERT INTO queued_messages (message_id, server_id, domain, bulk, source_pool_id)
-                 SELECT m.id, $2, coalesce(split_part(m.rcpt_to, '@', 2), ''), coalesce(
-                     (SELECT stream_type = 'broadcast' FROM message_streams WHERE id = m.stream_id),
-                     false),
-                     COALESCE(
-                         (SELECT ip_pool_id FROM message_streams
-                          WHERE id = m.stream_id AND server_id = $2),
-                         (SELECT ip_pool_id FROM servers WHERE id = $2))
-                 FROM messages m WHERE m.id = $1",
-            )
-            .bind(message_id)
-            .bind(server_id as i64)
-            .execute(&mut *tx)
-            .await?;
+            enqueue_stored_outbound(&mut tx, server_id, message_id, false).await?;
         }
 
         let row = sqlx::query(
@@ -5611,6 +5674,102 @@ impl PgMessageSink {
         Ok(OutboundRetry::Requeued(Box::new(message_record_from_row(
             &row,
         ))))
+    }
+
+    /// Release a held outgoing message (the dashboard's "Release"). In one
+    /// tenant transaction, with the message row locked: the message goes
+    /// back into the queue with a fresh attempt count and the queue row's
+    /// `manual` flag set, so the worker skips the checks that held it.
+    /// Messages that are not held, incoming messages and messages whose
+    /// content retention removed are refused.
+    pub async fn release_held(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<OutboundRelease, sqlx::Error> {
+        let mut tx = self.store.pool.begin().await?;
+        set_tenant_context(&mut tx, server_id).await?;
+        let row = sqlx::query(
+            "SELECT scope, status, content_purged_at IS NOT NULL AS purged FROM messages
+             WHERE id = $1 FOR UPDATE",
+        )
+        .bind(message_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(OutboundRelease::NotFound);
+        };
+        if row.get::<String, _>("scope") != "outgoing" {
+            tx.commit().await?;
+            return Ok(OutboundRelease::Incoming);
+        }
+        let status: String = row.get("status");
+        if status != "Held" {
+            tx.commit().await?;
+            return Ok(OutboundRelease::NotHeld { status });
+        }
+        if row.get::<bool, _>("purged") {
+            tx.commit().await?;
+            return Ok(OutboundRelease::ContentPurged);
+        }
+        // A hold completes the queue row, so normally there is none. One left
+        // over (a hold recorded by an older worker) is reused.
+        let updated = sqlx::query(
+            "UPDATE queued_messages SET manual = TRUE, retry_after = NULL, attempts = 0
+             WHERE message_id = $1 AND server_id = $2",
+        )
+        .bind(message_id)
+        .bind(server_id as i64)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if updated == 0 {
+            enqueue_stored_outbound(&mut tx, server_id, message_id, true).await?;
+        }
+        let row = sqlx::query(
+            "UPDATE messages SET status = 'Pending', held = FALSE
+             WHERE id = $1 RETURNING *",
+        )
+        .bind(message_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(OutboundRelease::Released(Box::new(
+            message_record_from_row(&row),
+        )))
+    }
+
+    /// Delete a held outgoing message with everything recorded for it, the
+    /// same set of rows data retention removes. Only `Held` outgoing
+    /// messages; the message row is locked while it is checked.
+    pub async fn delete_held(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<HeldDeletion, sqlx::Error> {
+        let mut tx = self.store.pool.begin().await?;
+        set_tenant_context(&mut tx, server_id).await?;
+        let row = sqlx::query("SELECT scope, status FROM messages WHERE id = $1 FOR UPDATE")
+            .bind(message_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(HeldDeletion::NotFound);
+        };
+        if row.get::<String, _>("scope") != "outgoing" {
+            tx.commit().await?;
+            return Ok(HeldDeletion::Incoming);
+        }
+        let status: String = row.get("status");
+        if status != "Held" {
+            tx.commit().await?;
+            return Ok(HeldDeletion::NotHeld { status });
+        }
+        crate::retention::delete_message_rows(&mut tx, server_id, &[message_id]).await?;
+        tx.commit().await?;
+        Ok(HeldDeletion::Deleted)
     }
 
     /// Delivery attempts (with timestamps) for a message, tenant-scoped.

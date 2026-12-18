@@ -17,6 +17,20 @@ integration tests) is green.
 
 ### Added
 
+- **Release and delete held mail, and act on messages in bulk.** A held
+  outgoing message (recipient on the suppression list) could not be sent
+  or cleared before. `POST /api/v2/server/messages/{id}/release` puts it
+  back into the queue as a manual release, and the worker skips the checks
+  that hold mail for it, as Postal does. `DELETE /api/v2/server/messages/{id}`
+  deletes a held message with its deliveries, opens, clicks, tracking
+  tokens and share links. `POST /api/v2/server/messages/bulk` retries,
+  releases or deletes up to 500 messages by id, or every message with a
+  given status in pages of 500, and reports each message as done or
+  skipped with a reason. The dashboard's message list gets row selection
+  with Retry, Release and Delete, plus "Retry all soft-failed", "Release
+  all held" and "Delete all held" while filtered by that status; the
+  message page gets Release and Delete next to "Retry now". Migration 0057
+  adds the `manual` flag to `queued_messages`. See `docs/sending.md`.
 - **Track domains behind a reverse proxy.** Verification of a per-server
   track domain accepts an HTTP check when the domain has no CNAME to the
   installation: the server fetches
