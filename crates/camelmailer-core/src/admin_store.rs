@@ -339,6 +339,15 @@ pub trait AdminStore: Send + Sync {
     /// queue, lifecycle outbox), by lock id.
     async fn cluster_leases(&self) -> Result<Vec<NodeLeases>, StoreError>;
 
+    /// The installation signing key (PEM) that `camelmailer initialize`
+    /// generated because no key file was configured; `None` until then.
+    /// A secret: never render it in a response or a log line.
+    async fn stored_signing_key(&self) -> Result<Option<String>, StoreError>;
+    /// Store `pem` as the installation signing key unless one is stored
+    /// already, and return the stored key. A stored key is never replaced,
+    /// so concurrent callers all get the same (first) key.
+    async fn store_signing_key_once(&self, pem: &str) -> Result<String, StoreError>;
+
     /// Assign (or clear) a server's outbound IP pool.
     async fn set_server_ip_pool(
         &self,
@@ -1504,6 +1513,18 @@ impl AdminStore for crate::store::MemoryStore {
     async fn cluster_leases(&self) -> Result<Vec<NodeLeases>, StoreError> {
         // The in-memory store has no delivery queues.
         Ok(Vec::new())
+    }
+
+    async fn stored_signing_key(&self) -> Result<Option<String>, StoreError> {
+        Ok(self.inner.read().unwrap().stored_signing_key.clone())
+    }
+
+    async fn store_signing_key_once(&self, pem: &str) -> Result<String, StoreError> {
+        let mut inner = self.inner.write().unwrap();
+        Ok(inner
+            .stored_signing_key
+            .get_or_insert_with(|| pem.to_string())
+            .clone())
     }
 
     async fn set_server_ip_pool(

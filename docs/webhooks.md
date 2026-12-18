@@ -260,6 +260,9 @@ If the installation has no signing key on disk, signing is disabled: the
 worker logs a warning at startup and deliveries go out without the
 signature header. A webhook with `sign` set to false also skips the
 header. Treat a missing signature as untrusted when you rely on signing.
+The key `camelmailer initialize` stores in the database when there is no
+key file does not sign webhooks: it has no public half you could export,
+so set up a key file to get signed deliveries.
 
 ## Delivery semantics
 

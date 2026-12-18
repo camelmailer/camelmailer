@@ -156,16 +156,21 @@ location /track/ {
 ```
 
 How the HTTP check works: the token in the URL is derived from the
-installation signing key (`camelmailer.signing_key_path`) and the track
-domain's id and name, so nothing is stored and every web node answers the
-same. `GET /track/verify/{token}` answers `204 No Content` with the header
+installation signing key and the track domain's id and name, so nothing
+is stored per domain and every web node answers the same. The key is the
+file at `camelmailer.signing_key_path` when it exists. Without one,
+`camelmailer initialize` generates a key and stores it in the database,
+so the check also works in a Docker setup without a config file (see
+[configuration.md](configuration.md)). `GET /track/verify/{token}` answers `204 No Content` with the header
 `X-Camelmailer-Track-Proof` for a token of this installation and `404`
 for anything else; the check passes only when the proof header matches.
 A server that answers `204` to every request therefore does not pass. The
 check resolves the domain once and only connects to public addresses, it
 follows redirects on the same host only (at most three), and it gives up
-after 5 seconds. Without a signing key the HTTP check is unavailable and
-only the CNAME proves a track domain.
+after 5 seconds. Only when neither a key file nor a stored key exists
+(`initialize` has not run since the upgrade) is the HTTP check
+unavailable; then only the CNAME proves a track domain and
+`http_check_url` is `null`.
 
 ## The public endpoints
 

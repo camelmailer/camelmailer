@@ -178,6 +178,20 @@ pub async fn initialize() -> std::io::Result<()> {
         .await
         .map_err(std::io::Error::other)?;
     println!("Database is up to date.");
+    use camelmailer_api::installation_key::{ensure_signing_key, SigningKeySource};
+    match ensure_signing_key(&config, &store)
+        .await
+        .map_err(std::io::Error::other)?
+    {
+        SigningKeySource::Configured => {}
+        SigningKeySource::Kept => {
+            println!("Using the installation signing key stored in the database.")
+        }
+        SigningKeySource::Generated => println!(
+            "Generated an installation signing key and stored it in the database \
+             (no key file at camelmailer.signing_key_path)."
+        ),
+    }
     Ok(())
 }
 
@@ -376,12 +390,20 @@ pub async fn build_state(
         .with_feedback_store(pg.clone())
         .with_delivery_stats(pg.clone())
         .with_warmup_store(pg.clone())
-        .with_spf_resolver(spf_resolver);
+        .with_spf_resolver(spf_resolver)
+        .with_stored_signing_key()
+        .await;
         let tracking: Arc<dyn TrackingStore> = pg;
         Ok((state, Some(tracking)))
     } else {
         tracing::warn!("postgres is not enabled; using in-memory storage (non-persistent)");
         let memory = Arc::new(MemoryStore::new());
+        // Nothing runs `initialize` against in-memory storage, so the key
+        // for the track-domain HTTP check is made here (it lasts as long as
+        // the process, like everything else in memory).
+        camelmailer_api::installation_key::ensure_signing_key(config, memory.as_ref())
+            .await
+            .map_err(std::io::Error::other)?;
         let state = ApiState::full_with_billing(
             memory.clone(),
             Some(memory.clone()),
@@ -394,7 +416,9 @@ pub async fn build_state(
         .with_feedback_store(memory.clone())
         .with_delivery_stats(memory.clone())
         .with_warmup_store(memory)
-        .with_spf_resolver(spf_resolver);
+        .with_spf_resolver(spf_resolver)
+        .with_stored_signing_key()
+        .await;
         Ok((state, None))
     }
 }

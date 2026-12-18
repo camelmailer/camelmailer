@@ -28,6 +28,7 @@ mod workspace;
 mod xmldsig;
 
 mod insights;
+pub mod installation_key;
 mod ip_metrics;
 mod ip_warmup;
 mod lifecycle;

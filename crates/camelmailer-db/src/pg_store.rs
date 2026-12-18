@@ -2020,6 +2020,30 @@ impl AdminStore for PgStore {
         Ok(done.rows_affected())
     }
 
+    async fn stored_signing_key(&self) -> Result<Option<String>, StoreError> {
+        sqlx::query_scalar("SELECT private_key_pem FROM installation_signing_key WHERE singleton")
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(Self::sqlx_error)
+    }
+
+    async fn store_signing_key_once(&self, pem: &str) -> Result<String, StoreError> {
+        // The table holds at most one row (primary key on a column that can
+        // only be true), so of two concurrent inserts one does nothing and
+        // both read back the same key.
+        sqlx::query(
+            "INSERT INTO installation_signing_key (singleton, private_key_pem)
+             VALUES (true, $1) ON CONFLICT (singleton) DO NOTHING",
+        )
+        .bind(pem)
+        .execute(&self.pool)
+        .await
+        .map_err(Self::sqlx_error)?;
+        self.stored_signing_key()
+            .await?
+            .ok_or_else(|| StoreError::Other("the stored signing key vanished".into()))
+    }
+
     async fn cluster_leases(&self) -> Result<Vec<camelmailer_core::NodeLeases>, StoreError> {
         // queued_messages has no row-level security (only messages does), so
         // the counts cover every server.

@@ -69,12 +69,17 @@ pub(crate) fn dkim_public_key_b64(private_pem: &str) -> Option<String> {
 
 /// Generate the RSA-2048 DKIM key a new domain is created with.
 fn generate_dkim_key() -> Result<String, String> {
+    generate_rsa_key()
+}
+
+/// A fresh RSA-2048 private key in PKCS#8 PEM form.
+pub(crate) fn generate_rsa_key() -> Result<String, String> {
     use rsa::pkcs8::EncodePrivateKey;
     let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)
         .map_err(|error| format!("could not generate an RSA key: {error}"))?;
     key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
         .map(|pem| pem.to_string())
-        .map_err(|error| format!("could not encode the DKIM key: {error}"))
+        .map_err(|error| format!("could not encode the RSA key: {error}"))
 }
 
 fn dns_record_json(name: String, value: String) -> Value {
