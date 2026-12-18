@@ -4,7 +4,8 @@
 // label + an accessor per field) and the rows the view already holds; the
 // user picks which columns to include and a file format (CSV, JSON, or an
 // Excel-friendly CSV), and the file is generated client-side and
-// downloaded. No server round-trip.
+// downloaded. A view that pages on the server passes `loadRows` instead,
+// which fetches the whole filtered result when the user clicks Export.
 
 import { useMemo, useState } from "react"
 import { DownloadIcon } from "lucide-react"
@@ -69,6 +70,8 @@ export function DataExportDialog<T>({
   filename,
   columns,
   rows,
+  loadRows,
+  rowCount,
   defaultFormat = "csv",
 }: {
   open: boolean
@@ -78,11 +81,18 @@ export function DataExportDialog<T>({
   /** Base file name, without extension. */
   filename: string
   columns: ExportColumn<T>[]
-  rows: T[]
+  /** The rows to export, when the view already holds all of them. */
+  rows?: T[]
+  /** Fetch every row at export time (server-paged views). Wins over `rows`. */
+  loadRows?: () => Promise<T[]>
+  /** How many rows `loadRows` will return, for the description. */
+  rowCount?: number
   /** Which format is preselected. JSON suits records with long HTML bodies. */
   defaultFormat?: ExportFormat
 }) {
   const [format, setFormat] = useState<ExportFormat>(defaultFormat)
+  const [busy, setBusy] = useState(false)
+  const count = loadRows ? (rowCount ?? 0) : (rows?.length ?? 0)
   const [selected, setSelected] = useState<Set<string>>(
     () => new Set(columns.map((c) => c.key)),
   )
@@ -92,7 +102,7 @@ export function DataExportDialog<T>({
     [columns, selected],
   )
   const allOn = chosen.length === columns.length
-  const canExport = chosen.length > 0 && rows.length > 0
+  const canExport = chosen.length > 0 && count > 0 && !busy
 
   function toggle(key: string, on: boolean) {
     setSelected((current) => {
@@ -107,17 +117,31 @@ export function DataExportDialog<T>({
     setSelected(on ? new Set(columns.map((c) => c.key)) : new Set())
   }
 
-  function runExport() {
+  async function runExport() {
+    let data: T[]
+    if (loadRows) {
+      setBusy(true)
+      try {
+        data = await loadRows()
+      } catch (error) {
+        toast.error(error instanceof Error ? error.message : "Export failed")
+        return
+      } finally {
+        setBusy(false)
+      }
+    } else {
+      data = rows ?? []
+    }
     if (format === "json") {
-      const data = rows.map((row) => {
+      const records = data.map((row) => {
         const record: Record<string, unknown> = {}
         for (const column of chosen) record[column.key] = column.accessor(row)
         return record
       })
-      downloadFile(`${filename}.json`, JSON.stringify(data, null, 2), "application/json")
+      downloadFile(`${filename}.json`, JSON.stringify(records, null, 2), "application/json")
     } else {
       const header = chosen.map((c) => csvEscape(c.label))
-      const body = rows.map((row) =>
+      const body = data.map((row) =>
         chosen.map((column) => csvEscape(column.accessor(row))).join(","),
       )
       const csv = [header.join(","), ...body].join("\n") + "\n"
@@ -126,7 +150,7 @@ export function DataExportDialog<T>({
       const content = format === "excel" ? "﻿" + csv : csv
       downloadFile(`${filename}.csv`, content, "text/csv;charset=utf-8")
     }
-    toast.success(`Exported ${rows.length} row${rows.length === 1 ? "" : "s"}`)
+    toast.success(`Exported ${data.length} row${data.length === 1 ? "" : "s"}`)
     onOpenChange(false)
   }
 
@@ -137,7 +161,7 @@ export function DataExportDialog<T>({
           <DialogTitle>{title}</DialogTitle>
           <DialogDescription>
             {description ??
-              `Download ${rows.length} row${rows.length === 1 ? "" : "s"} as a file.`}
+              `Download ${count} row${count === 1 ? "" : "s"} as a file.`}
           </DialogDescription>
         </DialogHeader>
 
@@ -193,7 +217,7 @@ export function DataExportDialog<T>({
             Cancel
           </Button>
           <Button onClick={runExport} disabled={!canExport}>
-            <DownloadIcon className="size-4" /> Export
+            <DownloadIcon className="size-4" /> {busy ? "Exporting…" : "Export"}
           </Button>
         </DialogFooter>
       </DialogContent>

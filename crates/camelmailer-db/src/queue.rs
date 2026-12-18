@@ -102,6 +102,10 @@ pub struct QueuedMessageRow {
     pub server_id: Id,
     pub domain: String,
     pub attempts: i32,
+    /// A person put this row in the queue on purpose (a held message they
+    /// released). The worker skips the checks that hold mail for such a
+    /// row, as Postal does for `QueuedMessage#manual?`.
+    pub manual: bool,
 }
 
 fn queued_from_row(row: &PgRow) -> QueuedMessageRow {
@@ -111,6 +115,7 @@ fn queued_from_row(row: &PgRow) -> QueuedMessageRow {
         server_id: row.get::<i64, _>("server_id") as Id,
         domain: row.get("domain"),
         attempts: row.get("attempts"),
+        manual: row.get("manual"),
     }
 }
 

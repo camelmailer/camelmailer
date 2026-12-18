@@ -153,6 +153,8 @@ pub struct Session {
     /// A `Received-SPF:` header value computed by the server layer (envelope
     /// -From SPF evaluated against the client IP) and prepended to the stored
     /// message. `None` when SPF is not evaluated (record-only, never blocks).
+    /// Per transaction: cleared with the rest of the envelope, so one
+    /// message's verdict never reaches the next message on the connection.
     received_spf: Option<String>,
     helo_name: Option<String>,
     tls: bool,
@@ -255,6 +257,15 @@ impl Session {
         &self.recipients
     }
 
+    /// Whether the transaction has an incoming recipient (a route or a
+    /// return path), as opposed to only outgoing recipients relayed under a
+    /// credential.
+    pub fn has_incoming_recipients(&self) -> bool {
+        self.recipients
+            .iter()
+            .any(|recipient| recipient.kind != RecipientKind::Credential)
+    }
+
     pub fn mail_from(&self) -> Option<&str> {
         self.mail_from.as_deref()
     }
@@ -315,6 +326,7 @@ impl Session {
     fn transaction_reset(&mut self) {
         self.recipients.clear();
         self.mail_from = None;
+        self.received_spf = None;
         self.data = None;
         self.client_data_offset = 0;
         self.headers = None;
@@ -990,6 +1002,14 @@ impl Session {
             expires_at: Utc::now() + chrono::Duration::hours(24),
         });
 
+        // The message's tag, as an HTTP send's `tag`: `X-CamelMailer-Tag`, or Postal's
+        // `X-Postal-Tag` so senders that set it keep their tags. Only for authenticated sends.
+        let tag = if self.credential.is_some() {
+            submission_tag(&headers)
+        } else {
+            None
+        };
+
         let mut queued = Vec::with_capacity(recipients.len());
         for recipient in recipients {
             match recipient.kind {
@@ -1005,7 +1025,7 @@ impl Session {
                         domain_id: authenticated_domain_id,
                         credential_id: self.credential.as_ref().map(|c| c.id),
                         route_id: None,
-                        tag: None,
+                        tag: tag.clone(),
                         metadata: None,
                         stream_id: None,
                     });
@@ -1209,6 +1229,20 @@ fn split_header(line: &str) -> Option<(String, String)> {
     let key = line[..position].to_string();
     let value = line[position + 1..].trim_start().to_string();
     Some((key, value))
+}
+
+/// Longest tag kept from a header; longer values are cut at a character boundary.
+const TAG_MAX_CHARS: usize = 255;
+
+/// The tag an SMTP submission names in `X-CamelMailer-Tag` (preferred) or `X-Postal-Tag`:
+/// trimmed, `None` when absent or blank.
+fn submission_tag(headers: &HashMap<String, Vec<String>>) -> Option<String> {
+    ["x-camelmailer-tag", "x-postal-tag"]
+        .iter()
+        .filter_map(|name| headers.get(*name).and_then(|values| values.first()))
+        .map(|value| value.trim())
+        .find(|value| !value.is_empty())
+        .map(|value| value.chars().take(TAG_MAX_CHARS).collect())
 }
 
 /// Remove one message header, including any folded continuation lines, while

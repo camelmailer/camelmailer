@@ -1107,6 +1107,273 @@ async fn stats_and_bounces_are_tenant_scoped() {
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
+// ------------------------------------------- recipients
+
+#[tokio::test]
+async fn recipients_group_by_address_with_outcome_counts() {
+    let (app, token, _, store) = build_two_with_domains().await;
+    let first = send_one(
+        &app,
+        &token,
+        "news@alpha.example",
+        "One@Dest.example",
+        "A",
+        "t",
+    )
+    .await;
+    let second = send_one(
+        &app,
+        &token,
+        "news@alpha.example",
+        "one@dest.example",
+        "B",
+        "t",
+    )
+    .await;
+    let third = send_one(
+        &app,
+        &token,
+        "news@alpha.example",
+        "one@dest.example",
+        "C",
+        "t",
+    )
+    .await;
+    let other = send_one(
+        &app,
+        &token,
+        "news@alpha.example",
+        "two@dest.example",
+        "D",
+        "t",
+    )
+    .await;
+    let now = chrono::Utc::now();
+    store.set_message_created_at(first, now - chrono::Duration::hours(3));
+    store.set_message_created_at(second, now - chrono::Duration::hours(2));
+    store.set_message_created_at(third, now - chrono::Duration::hours(1));
+    store.set_message_created_at(other, now - chrono::Duration::minutes(10));
+    store.set_message_status(first, "Sent");
+    store.set_message_status(second, "SoftFail");
+    store.set_message_status(third, "Bounced");
+    store.set_message_status(other, "Held");
+    store.insert_open_record(first, open_event());
+    store.insert_click_record(second, click_event());
+
+    let (status, body) = request(&app, "/api/v2/server/recipients", Some(&token)).await;
+    assert_eq!(status, StatusCode::OK);
+    let data = &body["data"];
+    assert_eq!(data["totals"]["recipients"], 2);
+    assert_eq!(data["totals"]["messages"], 4);
+    assert_eq!(data["pagination"]["total"], 2);
+    assert_eq!(data["pagination"]["per_page"], 25);
+    let rows = data["recipients"].as_array().unwrap();
+    // default order: most recent activity first
+    assert_eq!(rows[0]["address"], "two@dest.example");
+    assert_eq!(rows[0]["latest_status"], "Held");
+    let one = &rows[1];
+    // case-insensitive grouping keeps the spelling of the latest message
+    assert_eq!(one["address"], "one@dest.example");
+    assert_eq!(one["messages"], 3);
+    assert_eq!(one["sent"], 1);
+    assert_eq!(one["soft_fail"], 1);
+    assert_eq!(one["bounced"], 1);
+    assert_eq!(one["held"], 0);
+    assert_eq!(one["opens"], 1);
+    assert_eq!(one["clicks"], 1);
+    assert_eq!(one["latest_status"], "Bounced");
+    assert_eq!(one["latest_message_id"], third);
+
+    // sort by messages, then a substring query, then the latest-status filter
+    let (_, body) = request(
+        &app,
+        "/api/v2/server/recipients?sort=messages",
+        Some(&token),
+    )
+    .await;
+    assert_eq!(body["data"]["recipients"][0]["address"], "one@dest.example");
+    let (_, body) = request(&app, "/api/v2/server/recipients?query=TWO@", Some(&token)).await;
+    assert_eq!(body["data"]["recipients"].as_array().unwrap().len(), 1);
+    assert_eq!(body["data"]["recipients"][0]["address"], "two@dest.example");
+    let (_, body) = request(
+        &app,
+        "/api/v2/server/recipients?status=Bounced",
+        Some(&token),
+    )
+    .await;
+    assert_eq!(body["data"]["totals"]["recipients"], 1);
+    assert_eq!(body["data"]["recipients"][0]["address"], "one@dest.example");
+
+    // paging keeps the totals of the whole set
+    let (_, body) = request(
+        &app,
+        "/api/v2/server/recipients?per_page=1&page=2",
+        Some(&token),
+    )
+    .await;
+    assert_eq!(body["data"]["pagination"]["total_pages"], 2);
+    assert_eq!(body["data"]["recipients"][0]["address"], "one@dest.example");
+    let (_, body) = request(
+        &app,
+        "/api/v2/server/recipients?per_page=1&page=9",
+        Some(&token),
+    )
+    .await;
+    assert_eq!(body["data"]["recipients"].as_array().unwrap().len(), 0);
+    assert_eq!(body["data"]["totals"]["recipients"], 2);
+}
+
+#[tokio::test]
+async fn recipients_respect_the_time_window() {
+    let (app, token, _, store) = build_two_with_domains().await;
+    let old = send_one(
+        &app,
+        &token,
+        "news@alpha.example",
+        "old@dest.example",
+        "A",
+        "t",
+    )
+    .await;
+    send_one(
+        &app,
+        &token,
+        "news@alpha.example",
+        "new@dest.example",
+        "B",
+        "t",
+    )
+    .await;
+    store.set_message_created_at(old, chrono::Utc::now() - chrono::Duration::days(40));
+
+    // default window is the last 30 days
+    let (_, body) = request(&app, "/api/v2/server/recipients", Some(&token)).await;
+    let rows = body["data"]["recipients"].as_array().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["address"], "new@dest.example");
+
+    let from = (chrono::Utc::now() - chrono::Duration::days(90))
+        .format("%Y-%m-%dT%H:%M:%SZ")
+        .to_string();
+    let (_, body) = request(
+        &app,
+        &format!("/api/v2/server/recipients?from={from}"),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(body["data"]["totals"]["recipients"], 2);
+    assert!(body["data"]["window"]["from"].is_string());
+}
+
+#[tokio::test]
+async fn recipients_reject_bad_parameters() {
+    let (app, token, _, _) = build_two_with_domains().await;
+    for query in [
+        "from=2025-01-01T00:00:00Z&to=2026-06-01T00:00:00Z",
+        "from=2026-06-01T00:00:00Z&to=2026-05-01T00:00:00Z",
+        "sort=name",
+        "status=Delivered",
+    ] {
+        let (status, body) = request(
+            &app,
+            &format!("/api/v2/server/recipients?{query}"),
+            Some(&token),
+        )
+        .await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{query}");
+        assert_eq!(body["error"]["code"], "ValidationError", "{query}");
+    }
+}
+
+#[tokio::test]
+async fn recipient_show_summarizes_one_address() {
+    let (app, token, _, store) = build_two_with_domains().await;
+    let a = send_one(
+        &app,
+        &token,
+        "news@alpha.example",
+        "one+tag@dest.example",
+        "A",
+        "t",
+    )
+    .await;
+    send_one(
+        &app,
+        &token,
+        "news@alpha.example",
+        "ONE+tag@dest.example",
+        "B",
+        "t",
+    )
+    .await;
+    send_one(
+        &app,
+        &token,
+        "news@alpha.example",
+        "xone+tag@dest.example",
+        "C",
+        "t",
+    )
+    .await;
+    store.set_message_status(a, "Sent");
+
+    let (status, body) = request(
+        &app,
+        "/api/v2/server/recipients/one%2Btag%40dest.example",
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let r = &body["data"]["recipient"];
+    assert_eq!(r["messages"], 2);
+    assert_eq!(r["sent"], 1);
+    assert_eq!(r["pending"], 1);
+
+    let (status, body) = request(
+        &app,
+        "/api/v2/server/recipients/nobody%40dest.example",
+        Some(&token),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["error"]["code"], "NotFound");
+
+    // the exact rcpt_to filter on /messages lists only that address
+    let (_, body) = request(
+        &app,
+        "/api/v2/server/messages?rcpt_to=One%2Btag%40dest.example",
+        Some(&token),
+    )
+    .await;
+    assert_eq!(body["data"]["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(body["data"]["pagination"]["total"], 2);
+}
+
+#[tokio::test]
+async fn recipients_are_tenant_scoped() {
+    let (app, token_a, token_b, _) = build_two_with_domains().await;
+    send_one(
+        &app,
+        &token_a,
+        "news@alpha.example",
+        "one@dest.example",
+        "A",
+        "t",
+    )
+    .await;
+
+    let (_, body) = request(&app, "/api/v2/server/recipients", Some(&token_b)).await;
+    assert_eq!(body["data"]["totals"]["recipients"], 0);
+    assert_eq!(body["data"]["recipients"].as_array().unwrap().len(), 0);
+    let (status, _) = request(
+        &app,
+        "/api/v2/server/recipients/one%40dest.example",
+        Some(&token_b),
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
 // ------------------------------------------- P5: message streams
 
 #[tokio::test]
@@ -1489,6 +1756,261 @@ async fn an_outgoing_message_is_sent_again_on_request() {
     )
     .await;
     assert_eq!(code, StatusCode::NOT_FOUND);
+}
+
+/// Send `count` messages from alpha and give each `status`.
+async fn seed_outgoing(
+    app: &Router,
+    token: &str,
+    store: &MS,
+    count: usize,
+    status: &str,
+) -> Vec<i64> {
+    let mut ids = Vec::new();
+    for n in 0..count {
+        let id = send_one(
+            app,
+            token,
+            "news@alpha.example",
+            &format!("r{n}@dest.example"),
+            "Seeded",
+            "t",
+        )
+        .await;
+        store.set_message_status(id, status);
+        ids.push(id);
+    }
+    ids
+}
+
+#[tokio::test]
+async fn a_held_message_is_released_into_the_queue() {
+    let (app, token, token_b, store) = build_two_with_domains().await;
+    let held = seed_outgoing(&app, &token, &store, 1, "Held").await[0];
+
+    // another server's key does not reach it
+    let (code, _) = post_json(
+        &app,
+        &format!("/api/v2/server/messages/{held}/release"),
+        &token_b,
+        json!({}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+
+    let (code, body) = post_json(
+        &app,
+        &format!("/api/v2/server/messages/{held}/release"),
+        &token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["released"], true);
+    assert_eq!(body["data"]["message"]["status"], "Pending");
+
+    // a message that is not held is not released
+    for status in ["Pending", "Sent", "SoftFail", "Bounced"] {
+        store.set_message_status(held, status);
+        let (code, body) = post_json(
+            &app,
+            &format!("/api/v2/server/messages/{held}/release"),
+            &token,
+            json!({}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT, "{status}");
+        assert_eq!(body["error"]["code"], "MessageNotHeld");
+    }
+
+    // nothing to send once retention removed the content
+    store.set_message_status(held, "Held");
+    store.purge_message_content(held);
+    let (code, body) = post_json(
+        &app,
+        &format!("/api/v2/server/messages/{held}/release"),
+        &token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "MessageContentPurged");
+
+    // an incoming message is released through the inbound endpoints
+    let server_id = store
+        .server_for_api_token(&token)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let incoming = seed_incoming(&store, server_id, "support@alpha.example", "Ticket");
+    store.set_message_status(incoming, "Held");
+    let (code, body) = post_json(
+        &app,
+        &format!("/api/v2/server/messages/{incoming}/release"),
+        &token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "MessageNotOutgoing");
+}
+
+#[tokio::test]
+async fn only_a_held_message_is_deleted() {
+    let (app, token, token_b, store) = build_two_with_domains().await;
+    let held = seed_outgoing(&app, &token, &store, 1, "Held").await[0];
+    let sent = seed_outgoing(&app, &token, &store, 1, "Sent").await[0];
+    let path = |id: i64| format!("/api/v2/server/messages/{id}");
+
+    let (code, _) = json_request(&app, "DELETE", &path(held), &token_b, json!({})).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    let (code, body) = json_request(&app, "DELETE", &path(sent), &token, json!({})).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "MessageNotHeld");
+
+    let (code, body) = json_request(&app, "DELETE", &path(held), &token, json!({})).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["deleted"], true);
+    assert_eq!(body["data"]["id"], held);
+    let (code, _) = request(&app, &path(held), Some(&token)).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    let (code, _) = request(&app, &path(sent), Some(&token)).await;
+    assert_eq!(code, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn bulk_actions_report_each_message() {
+    let (app, token, token_b, store) = build_two_with_domains().await;
+    let held = seed_outgoing(&app, &token, &store, 2, "Held").await;
+    let soft = seed_outgoing(&app, &token, &store, 1, "SoftFail").await[0];
+
+    let (code, body) = post_json(
+        &app,
+        "/api/v2/server/messages/bulk",
+        &token,
+        json!({ "action": "release", "ids": [held[0], soft, 999_999, held[0]] }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["action"], "release");
+    assert_eq!(body["data"]["done"], 1);
+    assert_eq!(body["data"]["skipped"], 2);
+    assert_eq!(body["data"]["more"], false);
+    let results = body["data"]["results"].as_array().unwrap();
+    // duplicates are acted on once
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0], json!({ "id": held[0], "result": "done" }));
+    assert_eq!(results[1]["reason"], "MessageNotHeld");
+    assert_eq!(results[2]["reason"], "NotFound");
+
+    // another server's key skips these messages as not found
+    let (_, body) = post_json(
+        &app,
+        "/api/v2/server/messages/bulk",
+        &token_b,
+        json!({ "action": "delete", "ids": [held[1]] }),
+    )
+    .await;
+    assert_eq!(body["data"]["results"][0]["reason"], "NotFound");
+
+    let (_, body) = post_json(
+        &app,
+        "/api/v2/server/messages/bulk",
+        &token,
+        json!({ "action": "retry", "ids": [soft] }),
+    )
+    .await;
+    assert_eq!(body["data"]["done"], 1);
+    let (_, body) = post_json(
+        &app,
+        "/api/v2/server/messages/bulk",
+        &token,
+        json!({ "action": "delete", "ids": [held[1]] }),
+    )
+    .await;
+    assert_eq!(body["data"]["done"], 1);
+    let (code, _) = request(
+        &app,
+        &format!("/api/v2/server/messages/{}", held[1]),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn bulk_filters_work_through_matching_messages_in_pages() {
+    let (app, token, _, store) = build_two_with_domains().await;
+    let soft = seed_outgoing(&app, &token, &store, 3, "SoftFail").await;
+    let held = seed_outgoing(&app, &token, &store, 1, "Held").await[0];
+
+    let (code, body) = post_json(
+        &app,
+        "/api/v2/server/messages/bulk",
+        &token,
+        json!({ "action": "retry", "filter": { "status": "SoftFail" }, "limit": 2 }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["done"], 2);
+    assert_eq!(body["data"]["more"], true);
+    assert_eq!(body["data"]["next_after_id"], soft[1]);
+
+    let (_, body) = post_json(
+        &app,
+        "/api/v2/server/messages/bulk",
+        &token,
+        json!({
+            "action": "retry",
+            "filter": { "status": "SoftFail", "after_id": soft[1] },
+            "limit": 2,
+        }),
+    )
+    .await;
+    assert_eq!(body["data"]["done"], 1);
+    assert_eq!(body["data"]["more"], false);
+    assert_eq!(body["data"]["next_after_id"], Value::Null);
+    for id in &soft {
+        let (_, body) = request(&app, &format!("/api/v2/server/messages/{id}"), Some(&token)).await;
+        assert_eq!(body["data"]["message"]["status"], "Pending");
+    }
+
+    // delete everything held; the soft fails are untouched
+    let (_, body) = post_json(
+        &app,
+        "/api/v2/server/messages/bulk",
+        &token,
+        json!({ "action": "delete", "filter": { "status": "Held" } }),
+    )
+    .await;
+    assert_eq!(
+        body["data"]["results"],
+        json!([{ "id": held, "result": "done" }])
+    );
+}
+
+#[tokio::test]
+async fn bulk_requests_are_validated() {
+    let (app, token, _, _) = build_two_with_domains().await;
+    let too_many: Vec<i64> = (1..=501).collect();
+    for body in [
+        json!({ "ids": [1] }),
+        json!({ "action": "archive", "ids": [1] }),
+        json!({ "action": "retry" }),
+        json!({ "action": "retry", "ids": [] }),
+        json!({ "action": "retry", "ids": too_many }),
+        json!({ "action": "retry", "ids": [1], "filter": { "status": "SoftFail" } }),
+        json!({ "action": "release", "filter": { "status": "SoftFail" } }),
+        json!({ "action": "delete", "filter": {} }),
+        json!({ "action": "retry", "filter": { "status": "SoftFail" }, "limit": 0 }),
+        json!({ "action": "retry", "filter": { "status": "SoftFail" }, "limit": 501 }),
+    ] {
+        let (code, response) =
+            post_json(&app, "/api/v2/server/messages/bulk", &token, body.clone()).await;
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(response["error"]["code"], "ValidationError", "{body}");
+    }
 }
 
 #[tokio::test]

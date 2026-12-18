@@ -19,6 +19,11 @@ export type NodeLeases = {
   oldest_lock_age_seconds: number | null
 }
 
+/** Something to configure for a node, from GET /api/v2/admin/cluster:
+ *  `private_addresses` (set cluster.public_addresses) or
+ *  `container_host_name` (set cluster.node_name). */
+export type NodeHint = { code: "private_addresses" | "container_host_name" | string; message: string }
+
 export type ClusterNode = {
   instance_id: string
   role: NodeRole
@@ -30,6 +35,11 @@ export type ClusterNode = {
   seconds_since_seen: number
   stopped_at: string | null
   details: Record<string, unknown>
+  /** The configured public addresses, else the detected ones. Missing on
+   *  answers of older versions. */
+  addresses?: string[]
+  address_source?: "configured" | "detected" | null
+  hints?: NodeHint[]
   leases: NodeLeases | null
 }
 
@@ -83,11 +93,16 @@ export type DnsCheckGroup = {
   checks: DnsCheck[]
 }
 
+/** A setting a complete DNS check needs and does not have. */
+export type MissingSetting = { setting: string; detail: string }
+
 export type DnsCheckRun = {
   summary: Record<CheckStatus, number>
   groups: DnsCheckGroup[]
   instructions: string[]
   truncated_domains: number
+  /** Missing on answers of older versions. */
+  missing_configuration?: MissingSetting[]
   checked_at: string
   cached?: boolean
 }
@@ -180,6 +195,12 @@ export type HostRow = {
   status: NodeStatus
   last_seen_at: string
   public_addresses: string[]
+  /** Addresses the processes detected themselves, shown when none are
+   *  configured. */
+  detected_addresses: string[]
+  /** What to configure for this host, each once, from its running
+   *  processes. */
+  hints: NodeHint[]
   leases: number
   nodes: ClusterNode[]
 }
@@ -198,6 +219,8 @@ export function hostRows(nodes: ClusterNode[]): HostRow[] {
       status: "stopped" as NodeStatus,
       last_seen_at: node.last_seen_at,
       public_addresses: [],
+      detected_addresses: [],
+      hints: [],
       leases: 0,
       nodes: [],
     }
@@ -214,6 +237,16 @@ export function hostRows(nodes: ClusterNode[]): HostRow[] {
         }
       }
     }
+    if (node.address_source === "detected") {
+      for (const address of node.addresses ?? []) {
+        if (!host.detected_addresses.includes(address)) host.detected_addresses.push(address)
+      }
+    }
+    if (node.status !== "stopped") {
+      for (const hint of node.hints ?? []) {
+        if (!host.hints.some((h) => h.code === hint.code)) host.hints.push(hint)
+      }
+    }
     if (node.leases && node.status !== "stopped") {
       host.leases +=
         node.leases.queued_messages + node.leases.webhook_requests + node.leases.lifecycle_events
@@ -227,6 +260,12 @@ export function hostRows(nodes: ClusterNode[]): HostRow[] {
       roles: roleOrder.filter((role) => host.roles.includes(role)),
     }))
     .sort((a, b) => STATUS_RANK[a.status] - STATUS_RANK[b.status] || a.node_name.localeCompare(b.node_name))
+}
+
+/** How many rows are stale or stopped: what the default "Live" filter
+ *  hides. */
+export function hiddenCount(rows: { status: NodeStatus }[]): number {
+  return rows.filter((row) => row.status !== "live").length
 }
 
 /** Seconds as "45 s", "5 min", "2 h". */

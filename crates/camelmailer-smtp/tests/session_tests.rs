@@ -1575,3 +1575,42 @@ fn a_suspended_organization_is_refused_at_rcpt_like_a_suspended_server() {
     assert_eq!(line(&reply), "535 Organization has been suspended");
     assert!(setup.session.recipients().is_empty());
 }
+
+#[test]
+fn authenticated_submissions_take_their_tag_from_the_tag_headers() {
+    for (header, expected) in [
+        (
+            Some("X-CamelMailer-Tag: order-confirmation"),
+            Some("order-confirmation"),
+        ),
+        (
+            Some("X-Postal-Tag:  payment-reminder "),
+            Some("payment-reminder"),
+        ),
+        (Some("X-Postal-Tag: "), None),
+        (None, None),
+    ] {
+        let mut setup = TestSetup::new();
+        setup.fixtures.verified_server_domain("example.com");
+        let credential = setup.fixtures.credential(CredentialType::Smtp, "key123");
+        setup.session.handle("HELO test.example.com");
+        setup
+            .session
+            .handle(&format!("AUTH PLAIN {}", to_smtp_plain(&credential.key)));
+        setup.session.handle("MAIL FROM: test@example.com");
+        setup.session.handle("RCPT TO: recipient@elsewhere.com");
+        setup.session.handle("DATA");
+        if let Some(header) = header {
+            setup.session.handle(header);
+        }
+        setup.session.handle("Subject: Test");
+        setup.session.handle("From: test@example.com");
+        setup.session.handle("To: recipient@elsewhere.com");
+        setup.session.handle("");
+        setup.session.handle("Body");
+        setup.session.handle("\r");
+        assert_eq!(line(&setup.session.handle(".\r")), "250 OK");
+        let messages = setup.sink.messages();
+        assert_eq!(messages[0].tag.as_deref(), expected, "{header:?}");
+    }
+}

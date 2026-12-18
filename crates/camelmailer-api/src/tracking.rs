@@ -136,9 +136,15 @@ async fn unsubscribe_post(
 /// Separate from [`tracking_router`] because it resolves through
 /// [`camelmailer_core::ServerStore`] (which both the Postgres and in-memory
 /// stores implement), so it is available regardless of the tracking backend.
+/// It also serves `GET /track/verify/{token}`, the HTTP proof of a track
+/// domain (`crate::track_proof`), which needs the API state too.
 pub fn unsubscribe_router(state: Arc<ApiState>) -> Router {
     Router::new()
         .route("/track/u/{token}", get(unsubscribe).post(unsubscribe_post))
+        .route(
+            "/track/verify/{token}",
+            get(crate::track_proof::track_verify),
+        )
         .with_state(state)
 }
 
