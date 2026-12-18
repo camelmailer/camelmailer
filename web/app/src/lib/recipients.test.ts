@@ -3,6 +3,7 @@ import {
   fetchAllPages,
   parseRecipientRange,
   recipientFailed,
+  recipientMessagesParams,
   recipientParams,
   recipientWindow,
 } from "./recipients"
@@ -95,5 +96,19 @@ describe("fetchAllPages", () => {
     }))
     expect(await fetchAllPages(fetchPage)).toEqual([1])
     expect(fetchPage).toHaveBeenCalledTimes(2)
+  })
+})
+
+describe("recipientMessagesParams", () => {
+  it("asks for the address's outgoing messages in the same window as the counts", () => {
+    const params = new URLSearchParams(
+      recipientMessagesParams("Jane+news@example.com", "7d", 2, 20, now).slice(1),
+    )
+    expect(params.get("scope")).toBe("outgoing")
+    expect(params.get("rcpt_to")).toBe("Jane+news@example.com")
+    expect(params.get("from")).toBe(recipientWindow("7d", now).from)
+    expect(params.get("to")).toBe(recipientWindow("7d", now).to)
+    expect(params.get("page")).toBe("2")
+    expect(params.get("per_page")).toBe("20")
   })
 })

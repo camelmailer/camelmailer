@@ -87,8 +87,33 @@ integration tests) is green.
   the new endpoint with server-side paging, search, a last-status filter and
   a time range of 24 hours, 7 days, 30 days or 90 days, and its CSV export
   pages through the full filtered result. The recipient detail shows the
-  counts for the chosen range and pages through every message to the
-  address.
+  counts for the chosen range and pages through the messages to the
+  address in that same range.
+- **Time window on the message lists.** `GET /api/v2/server/messages`,
+  `/bounces` and `/inbound` accept optional `from` and `to` (RFC 3339, as on
+  `/stats` and `/recipients`). A value that does not parse, or a `from`
+  after `to`, answers `422 ValidationError`.
+
+### Changed
+
+- **Recipient lookups use an index.** Migration 0058 adds
+  `messages.rcpt_to_lower`, a stored lower-case copy of `rcpt_to`, indexed
+  per server with the creation time. The exact `rcpt_to` filter and
+  `/recipients/{address}` now read that index instead of scanning the
+  server's messages: on a test database with one million messages, one
+  address over 365 days went from about 1 to 3 seconds to about 1 ms, and
+  the full recipient list over 365 days from about 5 to 8 seconds to about
+  2 seconds.
+
+### Migrations
+
+- **Migration 0058 locks `messages` while it runs.** Adding the stored
+  column rewrites the table once. Reads and writes of messages wait until it
+  has committed: about 60 seconds for one million messages (1.5 GB) on our
+  test machine, roughly 40 seconds per GB of
+  `pg_total_relation_size('messages')`. Run `camelmailer initialize` for
+  this release at a quiet moment. See docs/high-availability.md, "Upgrade
+  notes".
 
 - Dependency updates: `rustls` 0.23.49, `hickory-resolver` 0.26.4, `rcgen`,
   `roxmltree`, `rand`, `chrono`, `ipnet` and `zip`. rustls 0.23.49 deprecates

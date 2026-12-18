@@ -36,6 +36,15 @@ impl TestDatabase {
     /// Create a unique database, run the migrations and return the guard
     /// plus a pool of `max_connections` connections to it.
     pub async fn create(base: &str, max_connections: u32) -> (TestDatabase, PgPool) {
+        let (guard, pool) = Self::create_empty(base, max_connections).await;
+        camelmailer_db::migrate(&pool).await.unwrap();
+        (guard, pool)
+    }
+
+    /// Like [`TestDatabase::create`], without running any migration: for
+    /// tests that migrate step by step themselves.
+    #[allow(dead_code)] // shared with suites that only need `create`
+    pub async fn create_empty(base: &str, max_connections: u32) -> (TestDatabase, PgPool) {
         sweep_stale_test_databases(base).await;
         let suffix: String = {
             let mut rng = rand::rng();
@@ -54,7 +63,7 @@ impl TestDatabase {
             .unwrap();
         admin_pool.close().await;
         // From here on the guard owns the database, so a failing migration
-        // still cleans up.
+        // or test still cleans up.
         let guard = TestDatabase {
             base_url: base.to_owned(),
             name,
@@ -65,7 +74,6 @@ impl TestDatabase {
         let pool = camelmailer_db::connect(&url, max_connections)
             .await
             .unwrap();
-        camelmailer_db::migrate(&pool).await.unwrap();
         (guard, pool)
     }
 }
@@ -117,7 +125,7 @@ impl Drop for TestDatabase {
 }
 
 /// Seconds since the epoch, used to stamp throwaway database names.
-fn now_secs() -> u64 {
+pub fn now_secs() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())

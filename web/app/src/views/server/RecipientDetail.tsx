@@ -3,8 +3,8 @@
 // Recipients. The list shows everyone this server sent to in a time window
 // (24 hours to 90 days), aggregated and paged by the server API. The detail
 // answers "the customer says the mail never arrived": counts per outcome in
-// the window, and the full history of messages to this address, paged, with
-// expandable per-delivery SMTP details. Linked from the Messages list and
+// the window, and the messages to this address in the same window, paged,
+// with expandable per-delivery SMTP details. Linked from the Messages list and
 // the suppression list.
 
 import { useState } from "react"
@@ -46,6 +46,7 @@ import {
   fetchAllPages,
   RECIPIENT_RANGES,
   recipientFailed,
+  recipientMessagesParams,
   recipientParams,
   recipientRangeLabel,
   recipientWindow,
@@ -191,13 +192,22 @@ export function RecipientDetail({
   const router = useRouter()
   const [range, setRange] = useState<RecipientRange>(DEFAULT_RECIPIENT_RANGE)
   const [page, setPage] = useState(1)
+  // The instant the window ends. Counts and history read the same window, so
+  // the history lists exactly the messages the counts are made of. It moves
+  // when the range changes.
+  const [windowEnd, setWindowEnd] = useState(() => new Date())
+  const changeRange = (next: RecipientRange) => {
+    setRange(next)
+    setWindowEnd(new Date())
+    setPage(1)
+  }
 
   // Counts over the window. A 404 means no outgoing message to this address
   // in the window, shown as zeros.
   const summaryQuery = useQuery({
-    queryKey: ["recipient-summary", org, server, email, range],
+    queryKey: ["recipient-summary", org, server, email, range, windowEnd.getTime()],
     queryFn: async () => {
-      const { from, to } = recipientWindow(range, new Date())
+      const { from, to } = recipientWindow(range, windowEnd)
       const params = `?${new URLSearchParams({ from, to }).toString()}`
       try {
         return (await api!.recipient(email, params)).recipient
@@ -209,18 +219,11 @@ export function RecipientDetail({
     enabled: api !== null,
   })
 
-  // Every message to exactly this address, newest first, paged.
+  // Every message to exactly this address in the window, newest first, paged.
   const messagesQuery = useQuery({
-    queryKey: ["recipient-messages", org, server, email, page],
+    queryKey: ["recipient-messages", org, server, email, range, windowEnd.getTime(), page],
     queryFn: () =>
-      api!.messages(
-        `?${new URLSearchParams({
-          scope: "outgoing",
-          rcpt_to: email,
-          page: String(page),
-          per_page: String(HISTORY_PAGE_SIZE),
-        }).toString()}`,
-      ),
+      api!.messages(recipientMessagesParams(email, range, page, HISTORY_PAGE_SIZE, windowEnd)),
     enabled: api !== null,
     placeholderData: keepPreviousData,
   })
@@ -272,9 +275,9 @@ export function RecipientDetail({
       ) : (
         <>
           <div className="flex flex-wrap items-center gap-2">
-            <RangeSelect value={range} onChange={setRange} />
+            <RangeSelect value={range} onChange={changeRange} />
             <span className="text-sm text-muted-foreground">
-              Counts for messages sent in the {recipientRangeLabel(range).toLowerCase()}.
+              Counts and history for messages sent in the {recipientRangeLabel(range).toLowerCase()}.
             </span>
           </div>
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
@@ -291,7 +294,7 @@ export function RecipientDetail({
           </div>
 
           <div className="flex flex-wrap items-baseline justify-between gap-2 pt-2">
-            <h2 className="text-sm font-medium">All messages to this address</h2>
+            <h2 className="text-sm font-medium">Messages to this address</h2>
             {pagination && pagination.total > 0 && (
               <span className="text-sm text-muted-foreground tabular-nums">
                 {pagination.total.toLocaleString()} message{pagination.total === 1 ? "" : "s"},
@@ -306,7 +309,7 @@ export function RecipientDetail({
             <EmptyState
               icon={MailIcon}
               title="No messages to this address"
-              description="This server has not sent anything to this recipient."
+              description={`This server sent nothing to this recipient in the ${recipientRangeLabel(range).toLowerCase()}.`}
             >
               <SendMessageButton org={org} server={server} variant="outline" defaultTo={email} />
             </EmptyState>

@@ -5522,9 +5522,19 @@ impl PgMessageSink {
             qb.push(" AND campaign_id = ").push_bind(campaign_id as i64);
         }
         if let Some(rcpt_to) = &filter.rcpt_to {
-            qb.push(" AND lower(rcpt_to) = lower(")
+            // The stored lower-case column (migration 0058) compared with a
+            // lower-cased bind: `=` on text is leakproof, so the per-server
+            // address index qualifies under RLS. The bind is lower-cased in
+            // SQL so the folding matches the generated column exactly.
+            qb.push(" AND rcpt_to_lower = lower(")
                 .push_bind(rcpt_to.clone())
-                .push(")");
+                .push("::text)");
+        }
+        if let Some(from) = filter.from {
+            qb.push(" AND created_at >= ").push_bind(from);
+        }
+        if let Some(to) = filter.to {
+            qb.push(" AND created_at <= ").push_bind(to);
         }
         if let Some(query) = &filter.query {
             let like = format!("%{query}%");
@@ -5923,17 +5933,23 @@ impl PgMessageSink {
     /// tenant transaction (RLS scopes every table it reads).
     ///
     /// `m` is the window's outgoing messages (an index range scan on
-    /// `(server_id, created_at)`), `r` groups them by lower-cased address,
-    /// `f` applies the latest-status filter and numbers the rows in sort
-    /// order, and `page` keeps one page. Opens and clicks are counted only
-    /// for the addresses on that page, as two set-based aggregates. The
-    /// totals row is left-joined to the page so an empty page still reports
-    /// them. The ORDER BY comes from [`RecipientSort`], never from a caller.
+    /// `(server_id, created_at)`, or on `(server_id, rcpt_to_lower,
+    /// created_at)` for one address), `r` groups them by lower-cased
+    /// address, `f` applies the latest-status filter and numbers the rows in
+    /// sort order, and `page` keeps one page. `pm` looks up the window's
+    /// messages of just the page's addresses through the address index, and
+    /// opens and clicks are counted over those as two set-based aggregates.
+    /// The totals row is left-joined to the page so an empty page still
+    /// reports them. The ORDER BY comes from [`RecipientSort`], never from a
+    /// caller.
     ///
-    /// No index on `lower(rcpt_to)` backs the address filters: `lower()` is
-    /// not leakproof, so under the RLS policy the planner must run it after
-    /// the security qual and never uses such an index (checked with EXPLAIN).
-    /// The required window on `created_at` is what bounds the work.
+    /// Addresses are read from the stored `rcpt_to_lower` column (migration
+    /// 0058). An expression index on `lower(rcpt_to)` never qualifies under
+    /// the RLS policy because `lower()` is not leakproof; `=` on a plain text
+    /// column is, so address lookups use the per-server address index. The
+    /// address condition is only written into the statement when an address
+    /// is given: a `($4 IS NULL OR ...)` form would stop a cached generic
+    /// plan from using the index.
     ///
     /// [`RecipientSort`]: camelmailer_core::RecipientSort
     pub async fn recipients(
@@ -5945,14 +5961,19 @@ impl PgMessageSink {
             camelmailer_core::RecipientSort::LastActivity => "last_message_at DESC",
             camelmailer_core::RecipientSort::Messages => "messages DESC",
         };
+        let address_condition = if filter.address.is_some() {
+            "AND rcpt_to_lower = lower($4::text)"
+        } else {
+            "AND $4::text IS NULL"
+        };
         let sql = format!(
             "WITH m AS (
-                 SELECT id, lower(rcpt_to) AS addr, rcpt_to, status, created_at
+                 SELECT id, rcpt_to_lower AS addr, rcpt_to, status, created_at
                  FROM messages
                  WHERE scope = 'outgoing'
                    AND created_at >= $1 AND created_at <= $2
-                   AND ($3::text IS NULL OR strpos(lower(rcpt_to), $3) > 0)
-                   AND ($4::text IS NULL OR lower(rcpt_to) = $4)
+                   AND ($3::text IS NULL OR strpos(rcpt_to_lower, lower($3::text)) > 0)
+                   {address_condition}
              ),
              r AS (
                  SELECT addr,
@@ -5983,19 +6004,24 @@ impl PgMessageSink {
              page AS (
                  SELECT * FROM f WHERE rn > $6 AND rn <= $6 + $7
              ),
+             pm AS (
+                 SELECT p.addr, x.id
+                 FROM page p
+                 JOIN messages x ON x.rcpt_to_lower = p.addr
+                 WHERE x.scope = 'outgoing'
+                   AND x.created_at >= $1 AND x.created_at <= $2
+             ),
              opens AS (
-                 SELECT m.addr, count(*) AS n
-                 FROM loads l JOIN m ON m.id = l.message_id
-                 WHERE m.addr IN (SELECT addr FROM page)
-                 GROUP BY m.addr
+                 SELECT pm.addr, count(*) AS n
+                 FROM loads l JOIN pm ON pm.id = l.message_id
+                 GROUP BY pm.addr
              ),
              clicks AS (
-                 SELECT m.addr, count(*) AS n
+                 SELECT pm.addr, count(*) AS n
                  FROM link_clicks lc
                  JOIN links li ON li.id = lc.link_id
-                 JOIN m ON m.id = li.message_id
-                 WHERE m.addr IN (SELECT addr FROM page)
-                 GROUP BY m.addr
+                 JOIN pm ON pm.id = li.message_id
+                 GROUP BY pm.addr
              )
              SELECT t.total, t.total_messages, p.address, p.messages, p.sent, p.pending,
                     p.held, p.soft_fail, p.hard_fail, p.bounced, p.first_message_at,
@@ -6007,8 +6033,10 @@ impl PgMessageSink {
              LEFT JOIN clicks c ON c.addr = p.addr
              ORDER BY p.rn"
         );
-        let query = filter.query.as_deref().map(str::to_lowercase);
-        let address = filter.address.as_deref().map(str::to_lowercase);
+        // Both are lower-cased in SQL, by the same `lower()` that fills
+        // `rcpt_to_lower`, so the folding always matches the stored column.
+        let query = filter.query.as_deref();
+        let address = filter.address.as_deref();
         let mut tx = self.store.pool.begin().await?;
         set_tenant_context(&mut tx, server_id).await?;
         let rows = sqlx::query(&sql)

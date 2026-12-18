@@ -890,6 +890,8 @@ impl MemoryStore {
                     .as_deref()
                     .is_none_or(|r| m.rcpt_to.eq_ignore_ascii_case(r))
             })
+            .filter(|m| filter.from.is_none_or(|from| m.created_at >= from))
+            .filter(|m| filter.to.is_none_or(|to| m.created_at <= to))
             .filter(|m| {
                 query.as_deref().is_none_or(|q| {
                     m.subject

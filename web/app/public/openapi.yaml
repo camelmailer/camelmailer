@@ -190,6 +190,8 @@ paths:
         - { name: query, in: query, description: Substring match on subject / addresses, schema: { type: string } }
         - { name: rcpt_to, in: query, description: Exactly this recipient address, compared case-insensitively, schema: { type: string } }
         - { name: stream, in: query, description: Message-stream permalink, schema: { type: string } }
+        - { name: from, in: query, description: Only messages created at or after this instant (RFC 3339), schema: { type: string, format: date-time } }
+        - { name: to, in: query, description: Only messages created at or before this instant (RFC 3339), schema: { type: string, format: date-time } }
       responses:
         "200":
           description: Messages
@@ -208,6 +210,7 @@ paths:
                             items: { $ref: "#/components/schemas/Message" }
                           pagination: { $ref: "#/components/schemas/Pagination" }
         "401": { $ref: "#/components/responses/Unauthorized" }
+        "422": { $ref: "#/components/responses/ValidationError" }
 
   /api/v2/server/messages/batch:
     post:
@@ -494,8 +497,19 @@ paths:
       tags: [Inbound]
       summary: Search inbound / held messages
       security: [{ ServerApiKey: [] }]
+      parameters:
+        - { name: page, in: query, schema: { type: integer, minimum: 1 } }
+        - { name: per_page, in: query, schema: { type: integer, maximum: 100 } }
+        - { name: status, in: query, schema: { type: string } }
+        - { name: tag, in: query, schema: { type: string } }
+        - { name: query, in: query, description: Substring match on subject / recipient, schema: { type: string } }
+        - { name: rcpt_to, in: query, description: Exactly this recipient address, compared case-insensitively, schema: { type: string } }
+        - { name: stream, in: query, description: Message-stream permalink, schema: { type: string } }
+        - { name: from, in: query, description: Only messages created at or after this instant (RFC 3339), schema: { type: string, format: date-time } }
+        - { name: to, in: query, description: Only messages created at or before this instant (RFC 3339), schema: { type: string, format: date-time } }
       responses:
         "200": { $ref: "#/components/responses/Success" }
+        "422": { $ref: "#/components/responses/ValidationError" }
   /api/v2/server/inbound/{id}:
     get:
       tags: [Inbound]
@@ -609,8 +623,9 @@ paths:
       description: >
         The counts for one address (case-insensitive) in a time window, with
         the same window rules as the list. An address without an outgoing
-        message in the window answers `404`. List its messages with
-        `GET /api/v2/server/messages?scope=outgoing&rcpt_to=<address>`.
+        message in the window answers `404`. List the messages it counted
+        with `GET /api/v2/server/messages?scope=outgoing&rcpt_to=<address>`
+        and the same `from` and `to`.
       security: [{ ServerApiKey: [] }]
       parameters:
         - { name: address, in: path, required: true, description: The address, URL-encoded, schema: { type: string } }
@@ -651,8 +666,19 @@ paths:
         `undetermined` = unclassifiable). Correlated inbound DSNs also carry
         `bounce_for_id`, the original outgoing message id.
       security: [{ ServerApiKey: [] }]
+      parameters:
+        - { name: scope, in: query, schema: { type: string, enum: [incoming, outgoing] } }
+        - { name: page, in: query, schema: { type: integer, minimum: 1 } }
+        - { name: per_page, in: query, schema: { type: integer, maximum: 100 } }
+        - { name: status, in: query, schema: { type: string } }
+        - { name: tag, in: query, schema: { type: string } }
+        - { name: query, in: query, description: Substring match on subject / recipient, schema: { type: string } }
+        - { name: rcpt_to, in: query, description: Exactly this recipient address, compared case-insensitively, schema: { type: string } }
+        - { name: from, in: query, description: Only messages created at or after this instant (RFC 3339), schema: { type: string, format: date-time } }
+        - { name: to, in: query, description: Only messages created at or before this instant (RFC 3339), schema: { type: string, format: date-time } }
       responses:
         "200": { $ref: "#/components/responses/Success" }
+        "422": { $ref: "#/components/responses/ValidationError" }
   /api/v2/server/bounces/{id}:
     get:
       tags: [Stats]
