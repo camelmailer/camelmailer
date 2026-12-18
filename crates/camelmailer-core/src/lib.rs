@@ -17,6 +17,7 @@ pub mod lifecycle;
 pub mod message;
 pub mod mime;
 pub mod model;
+pub mod net;
 pub mod org_sso;
 pub mod quota;
 pub mod received_header;
