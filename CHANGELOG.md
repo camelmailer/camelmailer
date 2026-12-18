@@ -15,13 +15,81 @@ integration tests) is green.
 
 ## [Unreleased]
 
+## [0.18.0] - 2026-12-18
+
+### Migrations
+
+- **Migration 0058 locks `messages` while it runs.** Adding the stored
+  column rewrites the table once. Reads and writes of messages wait until it
+  has committed: about 60 seconds for one million messages (1.5 GB) on our
+  test machine, roughly 40 seconds per GB of
+  `pg_total_relation_size('messages')`. Run `camelmailer initialize` for
+  this release at a quiet moment. See docs/high-availability.md, "Upgrade
+  notes".
+
+### Changed
+
+- **The recipient detail lists the messages of its range.** The message
+  history on a recipient's page now uses the same time range as the counts
+  above it, through the new `from`/`to` on the message lists.
+- **Time window on the message lists.** `GET /api/v2/server/messages`,
+  `/bounces` and `/inbound` accept optional `from` and `to` (RFC 3339, as on
+  `/stats` and `/recipients`). A value that does not parse, or a `from`
+  after `to`, answers `422 ValidationError`.
+
+- **Recipient lookups use an index.** Migration 0058 adds
+  `messages.rcpt_to_lower`, a stored lower-case copy of `rcpt_to`, indexed
+  per server with the creation time. The exact `rcpt_to` filter and
+  `/recipients/{address}` now read that index instead of scanning the
+  server's messages: on a test database with one million messages, one
+  address over 365 days went from about 1 to 3 seconds to about 1 ms, and
+  the full recipient list over 365 days from about 5 to 8 seconds to about
+  2 seconds.
+
+- **Viewers can no longer change messages.** Before, the dashboard handed
+  every member a server API key, so a viewer could retry, release or delete
+  mail. The credentials list and detail now answer `"key": null` on API
+  and SMTP credentials for a viewer, and the dashboard reaches the
+  messaging API with the viewer's session, where the server answers `403
+  Forbidden` to retry, release, cancel, delete, bulk actions and other
+  writes. The dashboard disables those buttons for viewers with a tooltip.
+  Server API keys keep full access, so integrations are unaffected.
+
+- **A signing key for setups without a config file.** When no key file
+  exists at `camelmailer.signing_key_path`, `camelmailer initialize`
+  generates an RSA-2048 key once and stores it in the database (migration
+  0060, table `installation_signing_key`). Later runs keep it. The web
+  server loads it at start, so the HTTP check of track domains works in
+  the default Docker Compose setup and `http_check_url` is set there.
+  The stored key is used for nothing else: webhook signing and the DKIM
+  fallback for domains without their own key still need the key file, so
+  webhooks and mail look the same as before. A configured key file always
+  wins. The key is a secret in the database and in its backups; it never
+  appears in an API response or a log line. Run `camelmailer initialize`
+  (the Compose `migrate` service does) after upgrading. See
+  docs/configuration.md.
+- Dependency updates: `mailparse` 0.19, the cargo-minor group, the
+  dashboard's web-minor group and the GitHub Actions group.
+
+### Added
+
+- **Cancel a hold, as in Postal.** `POST /api/v2/server/messages/{id}/cancel`
+  settles a held outgoing message without sending it. The message gets the
+  new status `HoldCancelled` and a delivery entry with that status, stays
+  in the history, and fires the new webhook event `MessageHoldCancelled`.
+  It is final: release, delete and retry refuse it afterwards. The bulk
+  endpoint takes `cancel` too. The dashboard shows "Cancel hold" next to
+  Release and Delete, "Cancel all held" while filtered by Held, a
+  "cancelled" pill and a "Hold cancelled" status filter. Migration 0059
+  allows the new status in the `messages` and `deliveries` checks.
+
+- **Session access to the messaging API.** `/api/v2/server` accepts a user
+  session (`Authorization: Bearer` plus `X-CamelMailer-Server:
+  {org}/{server}`) next to `X-Server-API-Key`. Organization roles apply to
+  it: every role reads, and changing data needs `member` or higher.
+
 ### Security
 
-- `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659), and `serde`,
-  `serde_core`, `serde_derive` and `pin-project-lite` off yanked releases.
-  RUSTSEC-2026-0620 (`curve25519-dalek`, AVX-512 backend) is accepted in
-  `deny.toml`: in the 4.1 line that backend is compiled only on nightly, and
-  Camelmailer builds on the pinned stable toolchain.
 - `jsonwebtoken` 12 for OIDC ID token checks. It brings `ed25519-dalek` 3 with
   `curve25519-dalek` 5.1, which clears RUSTSEC-2026-0620, so `deny.toml` no
   longer ignores it. JWT signatures are now checked with `rsa` 0.10, which
@@ -30,6 +98,7 @@ integration tests) is green.
   signing still use `rsa` 0.9. jsonwebtoken 12 also rejects tokens with
   unknown critical header extensions and `sub`, `iss` or `aud` claims of the
   wrong JSON type.
+
 ## [0.17.0] - 2026-12-18
 
 ### Changed
@@ -87,33 +156,8 @@ integration tests) is green.
   the new endpoint with server-side paging, search, a last-status filter and
   a time range of 24 hours, 7 days, 30 days or 90 days, and its CSV export
   pages through the full filtered result. The recipient detail shows the
-  counts for the chosen range and pages through the messages to the
-  address in that same range.
-- **Time window on the message lists.** `GET /api/v2/server/messages`,
-  `/bounces` and `/inbound` accept optional `from` and `to` (RFC 3339, as on
-  `/stats` and `/recipients`). A value that does not parse, or a `from`
-  after `to`, answers `422 ValidationError`.
-
-### Changed
-
-- **Recipient lookups use an index.** Migration 0058 adds
-  `messages.rcpt_to_lower`, a stored lower-case copy of `rcpt_to`, indexed
-  per server with the creation time. The exact `rcpt_to` filter and
-  `/recipients/{address}` now read that index instead of scanning the
-  server's messages: on a test database with one million messages, one
-  address over 365 days went from about 1 to 3 seconds to about 1 ms, and
-  the full recipient list over 365 days from about 5 to 8 seconds to about
-  2 seconds.
-
-### Migrations
-
-- **Migration 0058 locks `messages` while it runs.** Adding the stored
-  column rewrites the table once. Reads and writes of messages wait until it
-  has committed: about 60 seconds for one million messages (1.5 GB) on our
-  test machine, roughly 40 seconds per GB of
-  `pg_total_relation_size('messages')`. Run `camelmailer initialize` for
-  this release at a quiet moment. See docs/high-availability.md, "Upgrade
-  notes".
+  counts for the chosen range and pages through every message to the
+  address.
 
 - Dependency updates: `rustls` 0.23.49, `hickory-resolver` 0.26.4, `rcgen`,
   `roxmltree`, `rand`, `chrono`, `ipnet` and `zip`. rustls 0.23.49 deprecates
@@ -139,30 +183,6 @@ integration tests) is green.
   all held" and "Delete all held" while filtered by that status; the
   message page gets Release and Delete next to "Retry now". Migration 0057
   adds the `manual` flag to `queued_messages`. See `docs/sending.md`.
-- **Cancel a hold, as in Postal.** `POST /api/v2/server/messages/{id}/cancel`
-  settles a held outgoing message without sending it. The message gets the
-  new status `HoldCancelled` and a delivery entry with that status, stays
-  in the history, and fires the new webhook event `MessageHoldCancelled`.
-  It is final: release, delete and retry refuse it afterwards. The bulk
-  endpoint takes `cancel` too. The dashboard shows "Cancel hold" next to
-  Release and Delete, "Cancel all held" while filtered by Held, a
-  "cancelled" pill and a "Hold cancelled" status filter. Migration 0059
-  allows the new status in the `messages` and `deliveries` checks.
-- **Session access to the messaging API.** `/api/v2/server` accepts a user
-  session (`Authorization: Bearer` plus `X-CamelMailer-Server:
-  {org}/{server}`) next to `X-Server-API-Key`. Organization roles apply to
-  it: every role reads, and changing data needs `member` or higher.
-
-### Changed
-
-- **Viewers can no longer change messages.** Before, the dashboard handed
-  every member a server API key, so a viewer could retry, release or delete
-  mail. The credentials list and detail now answer `"key": null` on API
-  and SMTP credentials for a viewer, and the dashboard reaches the
-  messaging API with the viewer's session, where the server answers `403
-  Forbidden` to retry, release, cancel, delete, bulk actions and other
-  writes. The dashboard disables those buttons for viewers with a tooltip.
-  Server API keys keep full access, so integrations are unaffected.
 
 - **Track domains behind a reverse proxy.** Verification of a per-server
   track domain accepts an HTTP check when the domain has no CNAME to the
@@ -175,19 +195,6 @@ integration tests) is green.
   and gives up after 5 seconds. New public route `GET /track/verify/{token}`;
   track domains carry `http_check_url`. See docs/tracking.md, "Behind a
   reverse proxy".
-- **A signing key for setups without a config file.** When no key file
-  exists at `camelmailer.signing_key_path`, `camelmailer initialize`
-  generates an RSA-2048 key once and stores it in the database (migration
-  0060, table `installation_signing_key`). Later runs keep it. The web
-  server loads it at start, so the HTTP check of track domains works in
-  the default Docker Compose setup and `http_check_url` is set there.
-  The stored key is used for nothing else: webhook signing and the DKIM
-  fallback for domains without their own key still need the key file, so
-  webhooks and mail look the same as before. A configured key file always
-  wins. The key is a secret in the database and in its backups; it never
-  appears in an API response or a log line. Run `camelmailer initialize`
-  (the Compose `migrate` service does) after upgrading. See
-  docs/configuration.md.
 
 - **DNS checks cover the installation's own host names**:
   `camelmailer.web_hostname` and `camelmailer.smtp_hostname` must resolve.
