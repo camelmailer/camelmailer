@@ -15,6 +15,44 @@ integration tests) is green.
 
 ## [Unreleased]
 
+### Added
+
+- **Track domains behind a reverse proxy.** Verification of a per-server
+  track domain accepts an HTTP check when the domain has no CNAME to the
+  installation: the server fetches
+  `<web_protocol>://<track domain>/track/verify/<token>` and verifies the
+  domain when this installation answers. Forward `/track/*` to the web
+  service and the domain verifies. The token and the answer derive from
+  the installation signing key, so nothing is stored. The check only
+  connects to public addresses, follows redirects on the same host only
+  and gives up after 5 seconds. New public route `GET /track/verify/{token}`;
+  track domains carry `http_check_url`. See docs/tracking.md, "Behind a
+  reverse proxy".
+- **DNS checks cover the installation's own host names**:
+  `camelmailer.web_hostname` and `camelmailer.smtp_hostname` must resolve.
+  Without `cluster.inbound_hostname` the inbound check falls back to
+  `camelmailer.smtp_hostname` and says so. The response lists settings a
+  complete check still needs (`missing_configuration`), and the DNS checks
+  page shows them, instead of leaving groups out without a word.
+- **Topology hints for Docker setups.** Each node carries the addresses it
+  is known by (configured, else detected) and hints when every address is
+  private or the host name is a container id, naming the setting to set
+  (`cluster.public_addresses` / `CAMELMAILER_PUBLIC_ADDRESSES`,
+  `cluster.node_name` / `CAMELMAILER_NODE_NAME`). `docker-compose.yml` and
+  `.env.example` pass both variables through.
+
+### Changed
+
+- **The topology shows live entries by default.** Stale and stopped
+  processes and hosts sit behind the Status filter, with a count of how
+  many there are. Stopped entries are now removed after 24 hours; entries
+  without a heartbeat still go after seven days.
+- An empty `CAMELMAILER_NODE_NAME` or `CAMELMAILER_PUBLIC_ADDRESSES` keeps
+  the values of the config file instead of clearing them.
+- The SSRF address classification moved from the worker into
+  `camelmailer_core::net`, shared by webhooks, HTTP routes and the track
+  domain check.
+
 ## [0.16.0] - 2026-11-15
 
 ### Added
