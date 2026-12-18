@@ -112,14 +112,26 @@ async fn request(
     )
 }
 
-async fn setup(key: Option<&str>) -> (Router, Arc<ProxyFetcher>, u64) {
-    let fetcher = Arc::new(ProxyFetcher {
+fn new_fetcher() -> Arc<ProxyFetcher> {
+    Arc::new(ProxyFetcher {
         target: Mutex::new(Target::ThisInstallation),
         app: OnceLock::new(),
         other: OnceLock::new(),
         urls: Mutex::new(Vec::new()),
-    });
-    let app = build_app(state_with(key, fetcher.clone()), None);
+    })
+}
+
+async fn setup(key: Option<&str>) -> (Router, Arc<ProxyFetcher>, u64) {
+    let fetcher = new_fetcher();
+    let state = state_with(key, fetcher.clone());
+    setup_with(state, fetcher).await
+}
+
+async fn setup_with(
+    state: Arc<ApiState>,
+    fetcher: Arc<ProxyFetcher>,
+) -> (Router, Arc<ProxyFetcher>, u64) {
+    let app = build_app(state, None);
     let other = build_app(state_with(Some("another key"), fetcher.clone()), None);
     let _ = fetcher.app.set(app.clone());
     let _ = fetcher.other.set(other);
@@ -281,4 +293,58 @@ async fn without_a_signing_key_only_the_cname_proves_a_track_domain() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+/// The default Docker setup has no config file and so no key file:
+/// `camelmailer initialize` stores a generated key, the web server loads it,
+/// and the HTTP check works with it.
+#[tokio::test]
+async fn without_a_config_file_the_stored_key_proves_a_track_domain() {
+    let config = camelmailer_config::Config::default();
+    assert!(camelmailer_api::installation_key::configured_signing_key(&config).is_none());
+    let store = Arc::new(MemoryStore::new());
+    camelmailer_api::installation_key::ensure_signing_key(&config, store.as_ref())
+        .await
+        .unwrap();
+    let fetcher = new_fetcher();
+    let state = ApiState::full_with_resolver(
+        store.clone(),
+        Some(store.clone()),
+        Some(store.clone()),
+        Some(GLOBAL_KEY.to_string()),
+        config,
+        Arc::new(StaticDnsResolver::new()),
+    )
+    .with_stored_signing_key()
+    .await
+    .with_track_proof_fetcher(fetcher.clone());
+    assert!(state.installation_signing_key_pem.is_none());
+    assert!(
+        state.installation_dkim_public_key.is_none(),
+        "the stored key is not a DKIM key"
+    );
+    let (app, fetcher, id) = setup_with(state, fetcher).await;
+
+    let (_, body) = request(&app, "GET", &format!("{BASE}/track_domains/{id}"), None).await;
+    let check_url = body["data"]["track_domain"]["http_check_url"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(check_url.contains("/track/verify/"), "{check_url}");
+    let body_text = body.to_string();
+    assert!(
+        !body_text.contains("PRIVATE KEY"),
+        "the key is never rendered"
+    );
+
+    let (status, body) = request(
+        &app,
+        "POST",
+        &format!("{BASE}/track_domains/{id}/verify"),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["track_domain"]["verified"], true);
+    assert_eq!(fetcher.urls.lock().unwrap().last().unwrap(), &check_url);
 }

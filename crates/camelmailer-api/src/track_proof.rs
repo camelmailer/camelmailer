@@ -128,11 +128,14 @@ async fn guarded_get(url: &str) -> Result<FetchedProof, String> {
     })
 }
 
-/// The installation secret the tokens are made with: the signing key.
+/// The installation secret the tokens are made with: the configured
+/// signing key, else the one `camelmailer initialize` stored.
 pub(crate) fn secret(state: &ApiState) -> Option<&[u8]> {
     state
         .installation_signing_key_pem
         .as_deref()
+        .filter(|key| !key.is_empty())
+        .or(state.stored_signing_key_pem.as_deref())
         .map(str::as_bytes)
         .filter(|key| !key.is_empty())
 }
@@ -160,7 +163,7 @@ pub(crate) async fn prove(
 ) -> Result<(), String> {
     let Some(secret) = secret(state) else {
         return Err(
-            "the HTTP check needs the installation signing key (camelmailer.signing_key_path)"
+            "the HTTP check needs the installation signing key: configure camelmailer.signing_key_path or run `camelmailer initialize`"
                 .into(),
         );
     };

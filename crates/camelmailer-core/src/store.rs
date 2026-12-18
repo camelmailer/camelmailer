@@ -211,6 +211,9 @@ pub(crate) struct MemoryStoreInner {
     pub(crate) source_address_checks: HashMap<String, SourceAddressCheck>,
     /// The cluster topology, by (instance id, role).
     pub(crate) cluster_nodes: HashMap<(String, String), ClusterNode>,
+    /// The installation signing key `camelmailer initialize` generated
+    /// (PEM); see [`crate::AdminStore::stored_signing_key`].
+    pub(crate) stored_signing_key: Option<String>,
     pub(crate) webhooks: HashMap<Id, Webhook>,
     /// Verified single sender addresses (per-address From authorization).
     pub(crate) sender_addresses: HashMap<Id, SenderAddress>,

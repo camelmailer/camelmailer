@@ -9205,3 +9205,44 @@ async fn cancelling_a_hold_keeps_the_message_records_it_and_queues_the_webhook()
         vec![held]
     );
 }
+
+// ------------------------------------------- installation signing key
+
+/// The installation signing key `camelmailer initialize` stores: absent at
+/// first, stored once, never replaced, and of two concurrent inserts both
+/// callers read back the same key.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn installation_signing_key_is_stored_once() {
+    let base = require_db!();
+    let (_db, pool) = test_pool(&base).await;
+    let store = PgStore::new(pool.clone());
+    assert!(store.stored_signing_key().await.unwrap().is_none());
+
+    let (a, b) = tokio::join!(
+        store.store_signing_key_once("key a"),
+        store.store_signing_key_once("key b")
+    );
+    let (a, b) = (a.unwrap(), b.unwrap());
+    assert_eq!(a, b, "both callers see the same key");
+    assert!(a == "key a" || a == "key b");
+    assert_eq!(
+        store.stored_signing_key().await.unwrap().as_deref(),
+        Some(a.as_str())
+    );
+
+    assert_eq!(store.store_signing_key_once("key c").await.unwrap(), a);
+    let rows: i64 = sqlx::query_scalar("SELECT count(*) FROM installation_signing_key")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(rows, 1);
+    assert!(
+        sqlx::query(
+            "INSERT INTO installation_signing_key (singleton, private_key_pem) VALUES (false, 'x')"
+        )
+        .execute(&pool)
+        .await
+        .is_err(),
+        "a second row is impossible"
+    );
+}

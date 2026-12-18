@@ -65,6 +65,11 @@ pub struct ApiState {
     /// — signs webhook test payloads exactly like the worker. `None` when
     /// the key file does not exist (signing is then skipped).
     pub installation_signing_key_pem: Option<String>,
+    /// PEM of the signing key `camelmailer initialize` generated and stored
+    /// in the database, loaded only when no key file exists
+    /// ([`ApiState::with_stored_signing_key`]). Used for nothing but the
+    /// track-domain HTTP proof; see [`crate::installation_key`].
+    pub stored_signing_key_pem: Option<String>,
     /// Per-organization SSO configuration (tenant OIDC/SAML/social). `None`
     /// when accounts storage is not enabled; the dashboard endpoints then
     /// report the feature unavailable.
@@ -114,6 +119,7 @@ impl ApiState {
             sso_github: Arc::new(crate::sso::HttpGithub::default()),
             webhook_sender: Arc::new(crate::webhook_send::ReqwestWebhookSender::new()),
             installation_signing_key_pem: None,
+            stored_signing_key_pem: None,
             org_sso_store: None,
             feedback_store: None,
             delivery_stats: None,
@@ -143,6 +149,7 @@ impl ApiState {
             sso_github: Arc::new(crate::sso::HttpGithub::default()),
             webhook_sender: Arc::new(crate::webhook_send::ReqwestWebhookSender::new()),
             installation_signing_key_pem: None,
+            stored_signing_key_pem: None,
             org_sso_store: None,
             feedback_store: None,
             delivery_stats: None,
@@ -309,8 +316,7 @@ impl ApiState {
         // The installation signing key doubles as the DKIM fallback for
         // domains without their own key (public half) and as the webhook
         // payload signing key (private half), when it exists.
-        let installation_signing_key_pem =
-            std::fs::read_to_string(&config.camelmailer.signing_key_path).ok();
+        let installation_signing_key_pem = crate::installation_key::configured_signing_key(&config);
         let installation_dkim_public_key = installation_signing_key_pem
             .as_deref()
             .and_then(crate::resources::dkim_public_key_b64);
@@ -326,6 +332,7 @@ impl ApiState {
             sso_github,
             webhook_sender,
             installation_signing_key_pem,
+            stored_signing_key_pem: None,
             org_sso_store: None,
             feedback_store: None,
             delivery_stats: None,

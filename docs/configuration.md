@@ -72,6 +72,27 @@ valid forever. Without a signing key the stack still runs — the worker
 logs a warning and skips webhook signing and DKIM for fallback-key
 domains; domains with their own key are always signed.
 
+**Without a key file**, `camelmailer initialize` generates an RSA-2048
+key once and stores it in the database (table `installation_signing_key`).
+This is what happens in the default Docker Compose setup, which runs
+without a config file. Later runs of `initialize` keep the stored key, and
+several hosts that share the database all use the same one. The web server
+loads it at start and uses it for one thing: the HTTP check of track
+domains behind a reverse proxy (see [tracking.md](tracking.md)). Webhook
+signing and the DKIM fallback still need the key file. The stored key has
+no published public half, so signing webhooks or mail with it would give
+receivers signatures they cannot check.
+
+A key file always wins. Once `camelmailer.signing_key_path` points at an
+existing file, every process uses the file and ignores the stored key.
+Switching changes the track-domain check URLs, which only matters for a
+reverse proxy that is checked again later: verified track domains stay
+verified.
+
+The stored key is a secret like the rest of the database. It is part of
+every database backup, so treat backups as confidential. It never appears
+in an API response or a log line.
+
 ### `postgres:` — storage
 
 ```yaml
@@ -810,7 +831,8 @@ The feature is compiled in by default (cargo feature `sentry` of the
 
 ## Production checklist
 
-- [ ] `POSTGRES_PASSWORD` strong; database backed up (it holds config *and* mail)
+- [ ] `POSTGRES_PASSWORD` strong; database backed up (it holds config, mail
+      and, without a key file, the generated signing key)
 - [ ] `signing.key` generated, mounted, DKIM TXT record published
 - [ ] SPF include published for every sending domain
 - [ ] `smtp_server.tls_enabled` with a real certificate, and

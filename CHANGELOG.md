@@ -175,6 +175,19 @@ integration tests) is green.
   and gives up after 5 seconds. New public route `GET /track/verify/{token}`;
   track domains carry `http_check_url`. See docs/tracking.md, "Behind a
   reverse proxy".
+- **A signing key for setups without a config file.** When no key file
+  exists at `camelmailer.signing_key_path`, `camelmailer initialize`
+  generates an RSA-2048 key once and stores it in the database (migration
+  0060, table `installation_signing_key`). Later runs keep it. The web
+  server loads it at start, so the HTTP check of track domains works in
+  the default Docker Compose setup and `http_check_url` is set there.
+  The stored key is used for nothing else: webhook signing and the DKIM
+  fallback for domains without their own key still need the key file, so
+  webhooks and mail look the same as before. A configured key file always
+  wins. The key is a secret in the database and in its backups; it never
+  appears in an API response or a log line. Run `camelmailer initialize`
+  (the Compose `migrate` service does) after upgrading. See
+  docs/configuration.md.
 
 - **DNS checks cover the installation's own host names**:
   `camelmailer.web_hostname` and `camelmailer.smtp_hostname` must resolve.
