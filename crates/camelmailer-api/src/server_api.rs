@@ -898,6 +898,8 @@ struct MessageListParams {
     status: Option<String>,
     tag: Option<String>,
     query: Option<String>,
+    /// Exactly this recipient address (case-insensitive).
+    rcpt_to: Option<String>,
     /// Restrict to one message stream (by permalink).
     stream: Option<String>,
     /// Restrict to messages produced by one broadcast campaign (by id).
@@ -967,6 +969,7 @@ async fn messages_index(
         status: params.status.filter(|s| !s.is_empty()),
         tag: params.tag.filter(|s| !s.is_empty()),
         query: params.query.filter(|s| !s.is_empty()),
+        rcpt_to: params.rcpt_to.filter(|s| !s.is_empty()),
         stream_id,
         campaign_id: params.campaign_id.map(|id| id as camelmailer_core::Id),
     };
@@ -1736,6 +1739,7 @@ async fn bounces_index(
         status: params.status.filter(|s| !s.is_empty()),
         tag: params.tag.filter(|s| !s.is_empty()),
         query: params.query.filter(|s| !s.is_empty()),
+        rcpt_to: params.rcpt_to.filter(|s| !s.is_empty()),
         stream_id: None,
         campaign_id: None,
     };
@@ -2005,6 +2009,7 @@ async fn inbound_index(
         status: params.status.filter(|s| !s.is_empty()),
         tag: params.tag.filter(|s| !s.is_empty()),
         query: params.query.filter(|s| !s.is_empty()),
+        rcpt_to: params.rcpt_to.filter(|s| !s.is_empty()),
         stream_id,
         campaign_id: None,
     };
@@ -4449,6 +4454,8 @@ pub fn build_server_router(state: Arc<ApiState>) -> Router {
         .route("/messages/{id}/raw", get(message_raw))
         .route("/messages/{id}/share", post(message_share_create))
         .route("/messages/{id}/insights", get(message_insights))
+        .route("/recipients", get(recipients::recipients_index))
+        .route("/recipients/{address}", get(recipients::recipient_show))
         .route("/stats", get(stats_show))
         .route("/stats/deliveries", get(delivery_stats_show))
         .route("/tags", get(tags_index))
@@ -4533,6 +4540,8 @@ pub fn build_server_router(state: Arc<ApiState>) -> Router {
 
     Router::new().nest("/api/v2/server", server)
 }
+
+mod recipients;
 
 #[cfg(test)]
 mod idempotency_tests;

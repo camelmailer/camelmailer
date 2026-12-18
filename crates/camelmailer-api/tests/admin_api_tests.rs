@@ -1323,6 +1323,100 @@ async fn dns_checks_report_the_records_to_set_and_cache_the_run() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
+/// The installation's own host names are checked; without
+/// `cluster.inbound_hostname` the inbound check falls back to the SMTP host
+/// name and says so; settings missing for a complete check are listed.
+#[tokio::test]
+async fn dns_checks_cover_the_installation_host_names_and_list_missing_settings() {
+    let ip = |v: &str| v.parse::<std::net::IpAddr>().unwrap();
+    let mut dns = FixedDns::default();
+    dns.ips
+        .insert("app.camel.example".into(), vec![ip("198.51.100.5")]);
+    dns.ips
+        .insert("smtp.camel.example".into(), vec![ip("198.51.100.5")]);
+    let store = Arc::new(MemoryStore::new());
+    let base = ApiState::new(store, Some(GLOBAL_KEY.to_string()));
+    let mut state = (*base).clone();
+    state.config.camelmailer.web_hostname = "app.camel.example".into();
+    state.config.camelmailer.smtp_hostname = "smtp.camel.example".into();
+    state.config.cluster.load_balancer_address = Some("198.51.100.5".into());
+    let state = Arc::new(state).with_dns_check_resolver(Arc::new(dns));
+    let app = build_router(state);
+
+    let (status, body) = request(
+        &app,
+        "GET",
+        "/api/v2/admin/dns_checks",
+        Some(GLOBAL_KEY),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let groups = body["data"]["groups"].as_array().unwrap();
+    let inbound = &groups[0];
+    assert_eq!(inbound["subject"], "smtp.camel.example");
+    assert_eq!(inbound["checks"][0]["kind"], "a");
+    assert_eq!(inbound["checks"][0]["status"], "ok");
+    assert!(inbound["checks"][0]["detail"]
+        .as_str()
+        .unwrap()
+        .contains("fallback: camelmailer.smtp_hostname"));
+    let web = &groups[1];
+    assert_eq!(web["subject"], "app.camel.example");
+    assert_eq!(web["checks"][0]["kind"], "resolves");
+    assert_eq!(web["checks"][0]["status"], "ok");
+    // The SMTP host name is covered by the inbound check, not checked twice.
+    assert_eq!(
+        groups
+            .iter()
+            .filter(|g| g["subject"] == "smtp.camel.example")
+            .count(),
+        1
+    );
+    let missing: Vec<&str> = body["data"]["missing_configuration"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["setting"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        missing,
+        vec![
+            "cluster.inbound_hostname",
+            "dns.track_domain",
+            "cluster.public_addresses"
+        ]
+    );
+
+    // With the defaults nothing of the installation is checked, and the
+    // response says which settings that takes.
+    let (app, _) = build_app().await;
+    let (_, body) = request(
+        &app,
+        "GET",
+        "/api/v2/admin/dns_checks",
+        Some(GLOBAL_KEY),
+        None,
+    )
+    .await;
+    let missing: Vec<&str> = body["data"]["missing_configuration"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["setting"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        missing,
+        vec![
+            "cluster.inbound_hostname",
+            "camelmailer.web_hostname",
+            "camelmailer.smtp_hostname",
+            "dns.track_domain",
+            "cluster.public_addresses"
+        ]
+    );
+}
+
 #[tokio::test]
 async fn dns_checks_cover_dkim_dmarc_and_inbound_mx_by_domain_role() {
     let (app, state) = build_dns_app(Arc::new(FixedDns::default())).await;

@@ -329,6 +329,12 @@ with different content or recipients receives `554`. Camelmailer removes this
 operational header before storing and delivering the message. It is not
 accepted on unauthenticated inbound mail.
 
+**Tags.** An authenticated SMTP message can carry its tag in an
+`X-CamelMailer-Tag` header, or in Postal's `X-Postal-Tag`, which is read too
+so Postal senders keep their tags. The value is trimmed and kept up to 255
+characters; it fills the same `tag` an HTTP send's payload sets, shown in the
+message list and in webhook payloads. The header stays in the message.
+
 **Managing credentials in the dashboard.** A server's **Credentials** tab
 lists every credential with its name, type and status. Opening one shows a
 details lightbox rather than a separate page: its status (Active or On
@@ -547,3 +553,49 @@ the queue simply grows. Start the `worker` process to move queued messages
 out the door. The full Docker Compose stack in the
 [Quickstart](quickstart.md) already includes the worker, so messages there
 are delivered (direct-to-MX, or via relays when configured).
+
+## Recipients
+
+`GET /api/v2/server/recipients` lists everyone the server sent to in a time
+window, one row per address. Addresses are grouped case-insensitively, and
+each row shows the address as written on its most recent message.
+
+```bash
+curl -s "$API/api/v2/server/recipients?from=2026-11-01T00:00:00Z&sort=messages&per_page=50" \
+  -H "X-Server-API-Key: $SERVER_KEY"
+```
+
+Each row carries `messages` and the count per outcome (`sent`, `pending`,
+`held`, `soft_fail`, `hard_fail`, `bounced`), the `opens` and `clicks` on
+those messages, `first_message_at`, `last_message_at`, and the
+`latest_status` and `latest_message_id` of the most recent message. The
+response also has the resolved `window` and `totals` for every recipient
+that matches, across all pages.
+
+| Parameter | Meaning |
+|---|---|
+| `from`, `to` | The window on the message creation time. `to` defaults to now, `from` to 30 days before `to`. The window may span at most 365 days. |
+| `query` | Substring of the address, case-insensitive. |
+| `status` | Only recipients whose latest message has this status (`Pending`, `Sent`, `SoftFail`, `HardFail`, `Held`, `Bounced`). |
+| `sort` | `last_activity` (most recent first, the default) or `messages` (most messages first). |
+| `page`, `per_page` | Paging, at most 100 rows per page. |
+
+A reversed window, one longer than 365 days, or an unknown `sort` or
+`status` answers `422 ValidationError`.
+
+`GET /api/v2/server/recipients/{address}` returns the same counts for one
+address (URL-encode it) and answers `404` when nothing went to it in the
+window. To page through that address's messages, filter the message list
+on the exact address:
+
+```bash
+curl -s "$API/api/v2/server/messages?scope=outgoing&rcpt_to=ada%40example.com&page=2" \
+  -H "X-Server-API-Key: $SERVER_KEY"
+```
+
+`rcpt_to` matches the whole address, case-insensitively. `query` stays a
+substring match on the subject and the recipient.
+
+The Recipients page in the dashboard reads the same endpoint. It offers the
+last 24 hours, 7 days, 30 days (the default) or 90 days, and its export
+pages through the whole filtered result.
