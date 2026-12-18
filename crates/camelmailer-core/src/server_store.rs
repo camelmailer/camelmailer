@@ -49,6 +49,8 @@ pub struct MessageFilter {
     pub tag: Option<String>,
     /// Case-insensitive substring match against subject or recipient.
     pub query: Option<String>,
+    /// Exactly this recipient address, compared case-insensitively.
+    pub rcpt_to: Option<String>,
     /// Restrict to one message stream (resolved id).
     pub stream_id: Option<Id>,
     /// Restrict to messages produced by one broadcast campaign.
@@ -192,6 +194,88 @@ pub struct StatsFilter {
     pub to: Option<chrono::DateTime<chrono::Utc>>,
     /// Restrict all counters to messages carrying exactly this tag.
     pub tag: Option<String>,
+}
+
+/// The longest time window one recipients query may cover. The aggregate
+/// reads every outgoing message inside the window, so the window is what
+/// bounds its cost.
+pub const RECIPIENTS_MAX_WINDOW_DAYS: i64 = 365;
+
+/// How a recipients listing is ordered. Both orders are descending, with
+/// the lower-cased address as the final tie-breaker so paging is stable.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RecipientSort {
+    /// Most recent message first.
+    #[default]
+    LastActivity,
+    /// Most messages first.
+    Messages,
+}
+
+impl RecipientSort {
+    /// Parse the API's `sort` value (`last_activity` or `messages`).
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "last_activity" => Some(Self::LastActivity),
+            "messages" => Some(Self::Messages),
+            _ => None,
+        }
+    }
+}
+
+/// Filter for the distinct outgoing recipients of a server.
+///
+/// Recipients are grouped by their lower-cased address. The time window
+/// (`from` and `to`, inclusive, on `created_at`) is required: the handler
+/// fills in a default and caps it at [`RECIPIENTS_MAX_WINDOW_DAYS`].
+#[derive(Debug, Clone)]
+pub struct RecipientFilter {
+    pub from: chrono::DateTime<chrono::Utc>,
+    pub to: chrono::DateTime<chrono::Utc>,
+    /// Case-insensitive substring of the address.
+    pub query: Option<String>,
+    /// Exactly this address (compared case-insensitively). Used for the
+    /// summary of one recipient.
+    pub address: Option<String>,
+    /// Only recipients whose latest message in the window has this status.
+    pub status: Option<String>,
+    pub sort: RecipientSort,
+    /// Rows to skip and the most rows to return, after filtering + sorting.
+    pub offset: u64,
+    pub limit: u64,
+}
+
+/// One outgoing recipient over a time window.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecipientSummary {
+    /// The address as written on the recipient's most recent message.
+    pub address: String,
+    pub messages: i64,
+    pub sent: i64,
+    pub pending: i64,
+    pub held: i64,
+    pub soft_fail: i64,
+    pub hard_fail: i64,
+    pub bounced: i64,
+    /// Open-tracking pixel loads and link clicks on these messages.
+    pub opens: i64,
+    pub clicks: i64,
+    pub first_message_at: chrono::DateTime<chrono::Utc>,
+    pub last_message_at: chrono::DateTime<chrono::Utc>,
+    /// The status of the most recent message (by `created_at`, then id).
+    pub latest_status: String,
+    /// The id of that most recent message.
+    pub latest_message_id: i64,
+}
+
+/// One page of recipients plus the totals of the whole filtered set.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RecipientPage {
+    pub recipients: Vec<RecipientSummary>,
+    /// Distinct recipients matching the filter (all pages).
+    pub total: i64,
+    /// Messages to those recipients inside the window (all pages).
+    pub total_messages: i64,
 }
 
 /// The start instants of three nested windows, narrowest first. What they
@@ -598,6 +682,15 @@ pub trait ServerStore: Send + Sync {
         server_id: Id,
         message_id: i64,
     ) -> Result<Option<MessageRecord>, StoreError>;
+
+    /// The distinct outgoing recipients of the server over the filter's
+    /// window, one page of them plus totals. Tenant-scoped (RLS in Postgres):
+    /// another server's messages never count.
+    async fn recipients(
+        &self,
+        server_id: Id,
+        filter: &RecipientFilter,
+    ) -> Result<RecipientPage, StoreError>;
 
     /// The tags used by the server's messages since `since`, with counts,
     /// most used first (ties by tag name). Tenant-scoped (RLS in Postgres).
@@ -1105,6 +1198,14 @@ impl ServerStore for crate::store::MemoryStore {
         Ok(self
             .message_for(server_id, message_id)
             .filter(|m| m.bounce || m.status == "Bounced"))
+    }
+
+    async fn recipients(
+        &self,
+        server_id: Id,
+        filter: &RecipientFilter,
+    ) -> Result<RecipientPage, StoreError> {
+        Ok(self.recipients_for(server_id, filter))
     }
 
     async fn tags(
@@ -1986,6 +2087,112 @@ mod tests {
                 count: 1
             }]
         );
+    }
+
+    fn to(server_id: Id, rcpt_to: &str) -> QueuedMessage {
+        QueuedMessage {
+            rcpt_to: rcpt_to.into(),
+            ..queued(server_id, None)
+        }
+    }
+
+    fn window(days: i64) -> RecipientFilter {
+        RecipientFilter {
+            from: Utc::now() - Duration::days(days),
+            to: Utc::now(),
+            query: None,
+            address: None,
+            status: None,
+            sort: RecipientSort::LastActivity,
+            offset: 0,
+            limit: 100,
+        }
+    }
+
+    #[tokio::test]
+    async fn recipients_group_count_page_and_stay_tenant_scoped() {
+        let store = MemoryStore::new();
+        let now = Utc::now();
+        let a1 = store.insert_message_record(to(1, "A@x.example")).id;
+        let a2 = store.insert_message_record(to(1, "a@x.example")).id;
+        let b = store.insert_message_record(to(1, "b@x.example")).id;
+        let old = store.insert_message_record(to(1, "old@x.example")).id;
+        let mut incoming = to(1, "in@x.example");
+        incoming.scope = MessageScope::Incoming;
+        store.insert_message_record(incoming);
+        // another server's mail to the same address never counts
+        store.insert_message_record(to(2, "a@x.example"));
+        store.set_message_created_at(a1, now - Duration::hours(5));
+        store.set_message_created_at(a2, now - Duration::hours(4));
+        store.set_message_created_at(b, now - Duration::hours(1));
+        store.set_message_created_at(old, now - Duration::days(40));
+        store.set_message_status(a1, "Sent");
+        store.set_message_status(a2, "HardFail");
+        store.set_message_status(b, "Held");
+        store.insert_open_record(
+            a1,
+            ActivityEvent {
+                ip_address: None,
+                user_agent: None,
+                url: None,
+                created_at: now,
+            },
+        );
+
+        let page = ServerStore::recipients(&store, 1, &window(30))
+            .await
+            .unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.total_messages, 3);
+        assert_eq!(page.recipients[0].address, "b@x.example");
+        let a = &page.recipients[1];
+        assert_eq!(a.address, "a@x.example");
+        assert_eq!((a.messages, a.sent, a.hard_fail, a.opens), (2, 1, 1, 1));
+        assert_eq!(a.latest_status, "HardFail");
+        assert_eq!(a.latest_message_id, a2);
+        assert_eq!(a.first_message_at, now - Duration::hours(5));
+
+        // sort by messages, latest-status filter, exact address, paging
+        let by_count = RecipientFilter {
+            sort: RecipientSort::Messages,
+            ..window(30)
+        };
+        let page = ServerStore::recipients(&store, 1, &by_count).await.unwrap();
+        assert_eq!(page.recipients[0].address, "a@x.example");
+        let held = RecipientFilter {
+            status: Some("Held".into()),
+            ..window(30)
+        };
+        let page = ServerStore::recipients(&store, 1, &held).await.unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.recipients[0].address, "b@x.example");
+        let exact = RecipientFilter {
+            address: Some("A@X.EXAMPLE".into()),
+            ..window(30)
+        };
+        let page = ServerStore::recipients(&store, 1, &exact).await.unwrap();
+        assert_eq!(page.total, 1);
+        let paged = RecipientFilter {
+            offset: 1,
+            limit: 1,
+            ..window(30)
+        };
+        let page = ServerStore::recipients(&store, 1, &paged).await.unwrap();
+        assert_eq!(page.total, 2);
+        assert_eq!(page.recipients.len(), 1);
+        assert_eq!(page.recipients[0].address, "a@x.example");
+
+        // a wider window reaches the old message
+        let page = ServerStore::recipients(&store, 1, &window(90))
+            .await
+            .unwrap();
+        assert_eq!(page.total, 3);
+        // server 2 sees only its own recipient
+        let page = ServerStore::recipients(&store, 2, &window(30))
+            .await
+            .unwrap();
+        assert_eq!(page.total, 1);
+        assert_eq!(page.recipients[0].messages, 1);
     }
 
     #[tokio::test]

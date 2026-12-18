@@ -15,6 +15,27 @@ integration tests) is green.
 
 ## [Unreleased]
 
+### Added
+
+- **Recipients endpoint.** `GET /api/v2/server/recipients` lists the
+  distinct outgoing recipients of a server in a time window (default the
+  last 30 days, at most 365), with message counts per outcome, opens,
+  clicks, first and last message and the latest status. It filters by
+  address substring and latest status, sorts by last activity or message
+  count, pages on the server and reports totals for the whole result.
+  `GET /api/v2/server/recipients/{address}` returns the same summary for
+  one address. The count runs as one query inside the tenant's row-level
+  security transaction. See docs/sending.md, "Recipients".
+- **`rcpt_to` filter on the message list.** `GET /api/v2/server/messages`
+  (and the bounce and inbound lists) accept `rcpt_to` to match exactly one
+  recipient address, case-insensitively.
+- **Recipients in the dashboard read the whole window.** The Recipients
+  page used to group only the last 100 messages in the browser. It now uses
+  the new endpoint with server-side paging, search, a last-status filter and
+  a time range of 24 hours, 7 days, 30 days or 90 days, and its CSV export
+  pages through the full filtered result. The recipient detail shows the
+  counts for the chosen range and pages through every message to the
+  address.
 ### Fixed
 
 - **No SPF check or `Received-SPF` header on authenticated SMTP submissions

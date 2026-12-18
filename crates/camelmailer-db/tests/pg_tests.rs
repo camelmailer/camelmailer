@@ -8360,3 +8360,212 @@ async fn placement_rounds_tests_and_signals() {
     let summary = store.latest_feedback_snapshots("placement").await.unwrap();
     assert_eq!(summary.len(), 1, "one row per provider and IP");
 }
+
+// ------------------------------------------- recipients aggregate
+
+/// Set a message's status and age inside the tenant's RLS context (the test
+/// role is not a superuser, so a bare UPDATE would see no rows).
+async fn set_status_and_age(
+    pool: &PgPool,
+    server_id: camelmailer_core::Id,
+    message_id: i64,
+    status: &str,
+    created_at: chrono::DateTime<chrono::Utc>,
+) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('camelmailer.server_id', $1, true)")
+        .bind(server_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let updated = sqlx::query("UPDATE messages SET status = $2, created_at = $3 WHERE id = $1")
+        .bind(message_id)
+        .bind(status)
+        .bind(created_at)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recipients_aggregate_matches_the_memory_store_and_is_tenant_scoped() {
+    use camelmailer_core::{RecipientFilter, RecipientSort};
+    use chrono::{Duration, DurationRound, Utc};
+
+    let base = require_db!();
+    let (_db, pool) = test_pool(&base).await;
+    let f = fixtures(pool.clone()).await;
+    let other = f
+        .store
+        .create_server(NewServer {
+            organization_id: f.organization.id,
+            name: "Other".into(),
+            permalink: "other".into(),
+            mode: ServerMode::Live,
+        })
+        .await
+        .unwrap();
+    let sink = PgMessageSink::new(f.store.clone());
+    // Postgres keeps microseconds; truncate so the read-back compares equal
+    let now = Utc::now().duration_trunc(Duration::seconds(1)).unwrap();
+
+    let outgoing = |server_id, rcpt: &str| {
+        let mut message = message_for(server_id, rcpt);
+        message.scope = MessageScope::Outgoing;
+        message
+    };
+    let a1 = f
+        .store
+        .store_outgoing(outgoing(f.server.id, "A@x.example"))
+        .await
+        .unwrap()
+        .id;
+    let a2 = f
+        .store
+        .store_outgoing(outgoing(f.server.id, "a@x.example"))
+        .await
+        .unwrap()
+        .id;
+    let b = f
+        .store
+        .store_outgoing(outgoing(f.server.id, "b@x.example"))
+        .await
+        .unwrap()
+        .id;
+    let old = f
+        .store
+        .store_outgoing(outgoing(f.server.id, "old@x.example"))
+        .await
+        .unwrap()
+        .id;
+    // an incoming message is not a recipient
+    f.store
+        .store_outgoing(message_for(f.server.id, "in@x.example"))
+        .await
+        .unwrap();
+    // the other tenant's mail to the same address never counts
+    let theirs = f
+        .store
+        .store_outgoing(outgoing(other.id, "a@x.example"))
+        .await
+        .unwrap()
+        .id;
+    set_status_and_age(&pool, f.server.id, a1, "Sent", now - Duration::hours(5)).await;
+    set_status_and_age(&pool, f.server.id, a2, "HardFail", now - Duration::hours(4)).await;
+    set_status_and_age(&pool, f.server.id, b, "Held", now - Duration::hours(1)).await;
+    set_status_and_age(&pool, f.server.id, old, "Sent", now - Duration::days(40)).await;
+    set_status_and_age(&pool, other.id, theirs, "Sent", now - Duration::hours(2)).await;
+    sink.record_load(f.server.id, a1, "1.2.3.4", "Mail")
+        .await
+        .unwrap();
+    let (link_id, _) = sink
+        .create_link(f.server.id, a2, "https://example.com")
+        .await
+        .unwrap();
+    sink.record_link_click(f.server.id, link_id, "1.2.3.4", "Mail")
+        .await
+        .unwrap();
+    sink.record_load(other.id, theirs, "1.2.3.4", "Mail")
+        .await
+        .unwrap();
+
+    let window = |days: i64| RecipientFilter {
+        from: now - Duration::days(days),
+        to: now,
+        query: None,
+        address: None,
+        status: None,
+        sort: RecipientSort::LastActivity,
+        offset: 0,
+        limit: 100,
+    };
+
+    let page = f.store.recipients(f.server.id, &window(30)).await.unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(page.total_messages, 3);
+    assert_eq!(page.recipients[0].address, "b@x.example");
+    let a = &page.recipients[1];
+    assert_eq!(a.address, "a@x.example");
+    assert_eq!(
+        (a.messages, a.sent, a.hard_fail, a.opens, a.clicks),
+        (2, 1, 1, 1, 1)
+    );
+    assert_eq!(a.latest_status, "HardFail");
+    assert_eq!(a.latest_message_id, a2);
+    assert_eq!(a.first_message_at, now - Duration::hours(5));
+    assert_eq!(a.last_message_at, now - Duration::hours(4));
+
+    let by_count = RecipientFilter {
+        sort: RecipientSort::Messages,
+        ..window(30)
+    };
+    let page = f.store.recipients(f.server.id, &by_count).await.unwrap();
+    assert_eq!(page.recipients[0].address, "a@x.example");
+
+    let held = RecipientFilter {
+        status: Some("Held".into()),
+        ..window(30)
+    };
+    let page = f.store.recipients(f.server.id, &held).await.unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.recipients[0].address, "b@x.example");
+
+    let query = RecipientFilter {
+        query: Some("B@X".into()),
+        ..window(30)
+    };
+    let page = f.store.recipients(f.server.id, &query).await.unwrap();
+    assert_eq!(page.total, 1);
+
+    let exact = RecipientFilter {
+        address: Some("A@X.EXAMPLE".into()),
+        ..window(30)
+    };
+    let page = f.store.recipients(f.server.id, &exact).await.unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.recipients[0].messages, 2);
+
+    // an empty page past the end still reports the totals
+    let past_end = RecipientFilter {
+        offset: 5,
+        limit: 1,
+        ..window(30)
+    };
+    let page = f.store.recipients(f.server.id, &past_end).await.unwrap();
+    assert!(page.recipients.is_empty());
+    assert_eq!((page.total, page.total_messages), (2, 3));
+    let second = RecipientFilter {
+        offset: 1,
+        limit: 1,
+        ..window(30)
+    };
+    let page = f.store.recipients(f.server.id, &second).await.unwrap();
+    assert_eq!(page.recipients.len(), 1);
+    assert_eq!(page.recipients[0].address, "a@x.example");
+
+    let page = f.store.recipients(f.server.id, &window(90)).await.unwrap();
+    assert_eq!(page.total, 3);
+
+    // RLS: the other tenant sees only its own message and its own open
+    let page = f.store.recipients(other.id, &window(30)).await.unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.recipients[0].messages, 1);
+    assert_eq!(page.recipients[0].opens, 1);
+    assert_eq!(page.recipients[0].clicks, 0);
+
+    // the exact rcpt_to filter on the message list
+    let listed = f
+        .store
+        .messages(
+            f.server.id,
+            &MessageFilter {
+                rcpt_to: Some("A@x.EXAMPLE".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 2);
+}
