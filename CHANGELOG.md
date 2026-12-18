@@ -31,6 +31,30 @@ integration tests) is green.
   all held" and "Delete all held" while filtered by that status; the
   message page gets Release and Delete next to "Retry now". Migration 0057
   adds the `manual` flag to `queued_messages`. See `docs/sending.md`.
+- **Cancel a hold, as in Postal.** `POST /api/v2/server/messages/{id}/cancel`
+  settles a held outgoing message without sending it. The message gets the
+  new status `HoldCancelled` and a delivery entry with that status, stays
+  in the history, and fires the new webhook event `MessageHoldCancelled`.
+  It is final: release, delete and retry refuse it afterwards. The bulk
+  endpoint takes `cancel` too. The dashboard shows "Cancel hold" next to
+  Release and Delete, "Cancel all held" while filtered by Held, a
+  "cancelled" pill and a "Hold cancelled" status filter. Migration 0059
+  allows the new status in the `messages` and `deliveries` checks.
+- **Session access to the messaging API.** `/api/v2/server` accepts a user
+  session (`Authorization: Bearer` plus `X-CamelMailer-Server:
+  {org}/{server}`) next to `X-Server-API-Key`. Organization roles apply to
+  it: every role reads, and changing data needs `member` or higher.
+
+### Changed
+
+- **Viewers can no longer change messages.** Before, the dashboard handed
+  every member a server API key, so a viewer could retry, release or delete
+  mail. The credentials list and detail now answer `"key": null` on API
+  and SMTP credentials for a viewer, and the dashboard reaches the
+  messaging API with the viewer's session, where the server answers `403
+  Forbidden` to retry, release, cancel, delete, bulk actions and other
+  writes. The dashboard disables those buttons for viewers with a tooltip.
+  Server API keys keep full access, so integrations are unaffected.
 
 ## [0.16.0] - 2026-11-15
 

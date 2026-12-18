@@ -457,7 +457,8 @@ removed answers `409 MessageContentPurged`.
 The worker holds an outgoing message instead of sending it when the
 recipient is on the server's suppression list (server-wide, or for the
 message's stream). A held message has status `Held` and stays held until
-someone releases or deletes it. Retry does not apply to it.
+someone releases it, cancels the hold or deletes it. Retry does not apply
+to it.
 
 **Release** sends it after all. Use **Release** on the message in the
 dashboard, or:
@@ -488,18 +489,42 @@ curl -X DELETE https://camelmailer.example/api/v2/server/messages/42 \
 Only held messages can be deleted this way; any other message answers `409
 MessageNotHeld`. Data retention remains the way older mail is removed.
 
+**Cancel hold** settles a held message without sending it and keeps it in
+the history, as Postal's "Cancel hold" does. Use **Cancel hold** on the
+message in the dashboard, or:
+
+```bash
+curl -X POST https://camelmailer.example/api/v2/server/messages/42/cancel \
+  -H "X-Server-API-Key: $KEY"
+```
+
+The message gets the status `HoldCancelled` and a delivery entry with the
+same status ("The hold on this message has been removed without action.").
+Webhooks subscribed to `MessageHoldCancelled` are called (see
+[webhooks](webhooks.md)). The message counts in the totals but as neither
+delivered, failed nor pending. Cancelling is final: release, delete and
+retry answer `409` for a cancelled message, and it stays until data
+retention removes it, like any other message. A message that is not held
+answers `409 MessageNotHeld`, an incoming one `409 MessageNotOutgoing`.
+Filter the message list by `status=HoldCancelled` to find them.
+
+All of these change a message, so in the dashboard they need the
+**member** role or higher. A viewer sees the buttons disabled, and the
+server refuses the request with `403 Forbidden` (see
+[Who may change messages](#who-may-change-messages)).
+
 ### Bulk actions
 
-`POST /api/v2/server/messages/bulk` retries, releases or deletes many
-outgoing messages in one request. Name the `action` (`retry`, `release` or
-`delete`) and either a list of `ids` (at most 500):
+`POST /api/v2/server/messages/bulk` retries, releases, cancels or deletes
+many outgoing messages in one request. Name the `action` (`retry`,
+`release`, `cancel` or `delete`) and either a list of `ids` (at most 500):
 
 ```json
 { "action": "release", "ids": [41, 42, 43] }
 ```
 
 or a `filter` with a `status` the action applies to (`Pending`, `SoftFail`
-or `HardFail` for retry, `Held` for release and delete):
+or `HardFail` for retry, `Held` for release, cancel and delete):
 
 ```json
 { "action": "retry", "filter": { "status": "SoftFail" } }
@@ -533,11 +558,30 @@ is reported as `NotFound`. A malformed request (unknown action, no ids or
 filter, both, too many ids, a status the action does not apply to) answers
 `422 ValidationError`.
 
-In the dashboard, select messages in the list to retry, release or delete
-them. While the list is filtered by **Soft fail** or **Held**, the toolbar
-offers **Retry all soft-failed**, **Release all held** and **Delete all
-held**. These act on every such message of the server, whatever the other
-filters show.
+In the dashboard, select messages in the list to retry, release, cancel
+or delete them. While the list is filtered by **Soft fail** or **Held**,
+the toolbar offers **Retry all soft-failed**, **Release all held**,
+**Cancel all held** and **Delete all held**. These act on every such
+message of the server, whatever the other filters show.
+
+### Who may change messages
+
+A server API key has the full server API, as before: that is the contract
+for integrations. The dashboard reaches the same API with the signed-in
+user's session instead (`Authorization: Bearer` plus the header
+`X-CamelMailer-Server: {organization}/{server}`), and then the organization
+roles apply. Every role may read messages, deliveries and statistics.
+Anything that changes data needs **member** or higher: retry, release,
+cancel and delete (single and bulk), sending, and editing templates,
+layouts, streams, subscribers and campaigns. A viewer gets `403 Forbidden`.
+Rendering a template preview changes nothing and stays open to viewers.
+A user who is not a member of the organization gets `404`, as in the admin
+API.
+
+Viewers also no longer see the secret of an API or SMTP credential: the
+credentials list and detail answer `"key": null` for them, so a viewer
+cannot take a server API key and act with it outside these rules. Members
+and above see keys as before.
 
 ### Local development without a worker
 
