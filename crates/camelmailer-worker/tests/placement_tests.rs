@@ -11,31 +11,18 @@ use camelmailer_core::{AdminStore, FeedbackStore, NewOrganization, NewServer, Se
 use camelmailer_db::{PgMessageSink, PgStore};
 use camelmailer_worker::placement::PlacementRunner;
 use camelmailer_worker::{ProcessOutcome, Worker};
-use rand::RngExt;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
-async fn test_pool() -> Option<sqlx::PgPool> {
+#[path = "../../camelmailer-db/tests/support/test_database.rs"]
+mod test_database;
+use test_database::TestDatabase;
+
+/// A throwaway database, or `None` when `CAMELMAILER_TEST_DATABASE_URL` is
+/// unset. The guard drops the database; keep it alive for the whole test.
+async fn test_pool() -> Option<(TestDatabase, sqlx::PgPool)> {
     let base = std::env::var("CAMELMAILER_TEST_DATABASE_URL").ok()?;
-    let name: String = {
-        let mut rng = rand::rng();
-        (0..12)
-            .map(|_| char::from(b'a' + rng.random_range(0..26)))
-            .collect()
-    };
-    let db_name = format!("cm_test_{name}");
-    let admin_pool = camelmailer_db::connect(&base, 1).await.unwrap();
-    sqlx::query(&format!("CREATE DATABASE {db_name}"))
-        .execute(&admin_pool)
-        .await
-        .unwrap();
-    admin_pool.close().await;
-    let position = base.rfind('/').unwrap();
-    let pool = camelmailer_db::connect(&format!("{}/{}", &base[..position], db_name), 4)
-        .await
-        .unwrap();
-    camelmailer_db::migrate(&pool).await.unwrap();
-    Some(pool)
+    Some(TestDatabase::create(&base, 4).await)
 }
 
 /// SMTP receiver that captures every message.
@@ -183,7 +170,7 @@ fn received_header(token: &str, ip: &str, spf: &str) -> String {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_round_sends_from_each_address_and_finds_inbox_and_spam_read_only() {
-    let Some(pool) = test_pool().await else {
+    let Some((_db, pool)) = test_pool().await else {
         eprintln!("skipping: CAMELMAILER_TEST_DATABASE_URL is not set");
         return;
     };
@@ -370,7 +357,7 @@ async fn a_round_sends_from_each_address_and_finds_inbox_and_spam_read_only() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn only_a_token_of_the_runner_on_its_server_picks_the_address() {
-    let Some(pool) = test_pool().await else {
+    let Some((_db, pool)) = test_pool().await else {
         return;
     };
     let store = PgStore::new(pool.clone());
