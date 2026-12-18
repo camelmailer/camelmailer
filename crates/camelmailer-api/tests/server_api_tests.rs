@@ -1758,6 +1758,261 @@ async fn an_outgoing_message_is_sent_again_on_request() {
     assert_eq!(code, StatusCode::NOT_FOUND);
 }
 
+/// Send `count` messages from alpha and give each `status`.
+async fn seed_outgoing(
+    app: &Router,
+    token: &str,
+    store: &MS,
+    count: usize,
+    status: &str,
+) -> Vec<i64> {
+    let mut ids = Vec::new();
+    for n in 0..count {
+        let id = send_one(
+            app,
+            token,
+            "news@alpha.example",
+            &format!("r{n}@dest.example"),
+            "Seeded",
+            "t",
+        )
+        .await;
+        store.set_message_status(id, status);
+        ids.push(id);
+    }
+    ids
+}
+
+#[tokio::test]
+async fn a_held_message_is_released_into_the_queue() {
+    let (app, token, token_b, store) = build_two_with_domains().await;
+    let held = seed_outgoing(&app, &token, &store, 1, "Held").await[0];
+
+    // another server's key does not reach it
+    let (code, _) = post_json(
+        &app,
+        &format!("/api/v2/server/messages/{held}/release"),
+        &token_b,
+        json!({}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+
+    let (code, body) = post_json(
+        &app,
+        &format!("/api/v2/server/messages/{held}/release"),
+        &token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["released"], true);
+    assert_eq!(body["data"]["message"]["status"], "Pending");
+
+    // a message that is not held is not released
+    for status in ["Pending", "Sent", "SoftFail", "Bounced"] {
+        store.set_message_status(held, status);
+        let (code, body) = post_json(
+            &app,
+            &format!("/api/v2/server/messages/{held}/release"),
+            &token,
+            json!({}),
+        )
+        .await;
+        assert_eq!(code, StatusCode::CONFLICT, "{status}");
+        assert_eq!(body["error"]["code"], "MessageNotHeld");
+    }
+
+    // nothing to send once retention removed the content
+    store.set_message_status(held, "Held");
+    store.purge_message_content(held);
+    let (code, body) = post_json(
+        &app,
+        &format!("/api/v2/server/messages/{held}/release"),
+        &token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "MessageContentPurged");
+
+    // an incoming message is released through the inbound endpoints
+    let server_id = store
+        .server_for_api_token(&token)
+        .await
+        .unwrap()
+        .unwrap()
+        .id;
+    let incoming = seed_incoming(&store, server_id, "support@alpha.example", "Ticket");
+    store.set_message_status(incoming, "Held");
+    let (code, body) = post_json(
+        &app,
+        &format!("/api/v2/server/messages/{incoming}/release"),
+        &token,
+        json!({}),
+    )
+    .await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "MessageNotOutgoing");
+}
+
+#[tokio::test]
+async fn only_a_held_message_is_deleted() {
+    let (app, token, token_b, store) = build_two_with_domains().await;
+    let held = seed_outgoing(&app, &token, &store, 1, "Held").await[0];
+    let sent = seed_outgoing(&app, &token, &store, 1, "Sent").await[0];
+    let path = |id: i64| format!("/api/v2/server/messages/{id}");
+
+    let (code, _) = json_request(&app, "DELETE", &path(held), &token_b, json!({})).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    let (code, body) = json_request(&app, "DELETE", &path(sent), &token, json!({})).await;
+    assert_eq!(code, StatusCode::CONFLICT);
+    assert_eq!(body["error"]["code"], "MessageNotHeld");
+
+    let (code, body) = json_request(&app, "DELETE", &path(held), &token, json!({})).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["deleted"], true);
+    assert_eq!(body["data"]["id"], held);
+    let (code, _) = request(&app, &path(held), Some(&token)).await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+    let (code, _) = request(&app, &path(sent), Some(&token)).await;
+    assert_eq!(code, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn bulk_actions_report_each_message() {
+    let (app, token, token_b, store) = build_two_with_domains().await;
+    let held = seed_outgoing(&app, &token, &store, 2, "Held").await;
+    let soft = seed_outgoing(&app, &token, &store, 1, "SoftFail").await[0];
+
+    let (code, body) = post_json(
+        &app,
+        "/api/v2/server/messages/bulk",
+        &token,
+        json!({ "action": "release", "ids": [held[0], soft, 999_999, held[0]] }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["action"], "release");
+    assert_eq!(body["data"]["done"], 1);
+    assert_eq!(body["data"]["skipped"], 2);
+    assert_eq!(body["data"]["more"], false);
+    let results = body["data"]["results"].as_array().unwrap();
+    // duplicates are acted on once
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0], json!({ "id": held[0], "result": "done" }));
+    assert_eq!(results[1]["reason"], "MessageNotHeld");
+    assert_eq!(results[2]["reason"], "NotFound");
+
+    // another server's key skips these messages as not found
+    let (_, body) = post_json(
+        &app,
+        "/api/v2/server/messages/bulk",
+        &token_b,
+        json!({ "action": "delete", "ids": [held[1]] }),
+    )
+    .await;
+    assert_eq!(body["data"]["results"][0]["reason"], "NotFound");
+
+    let (_, body) = post_json(
+        &app,
+        "/api/v2/server/messages/bulk",
+        &token,
+        json!({ "action": "retry", "ids": [soft] }),
+    )
+    .await;
+    assert_eq!(body["data"]["done"], 1);
+    let (_, body) = post_json(
+        &app,
+        "/api/v2/server/messages/bulk",
+        &token,
+        json!({ "action": "delete", "ids": [held[1]] }),
+    )
+    .await;
+    assert_eq!(body["data"]["done"], 1);
+    let (code, _) = request(
+        &app,
+        &format!("/api/v2/server/messages/{}", held[1]),
+        Some(&token),
+    )
+    .await;
+    assert_eq!(code, StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn bulk_filters_work_through_matching_messages_in_pages() {
+    let (app, token, _, store) = build_two_with_domains().await;
+    let soft = seed_outgoing(&app, &token, &store, 3, "SoftFail").await;
+    let held = seed_outgoing(&app, &token, &store, 1, "Held").await[0];
+
+    let (code, body) = post_json(
+        &app,
+        "/api/v2/server/messages/bulk",
+        &token,
+        json!({ "action": "retry", "filter": { "status": "SoftFail" }, "limit": 2 }),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["data"]["done"], 2);
+    assert_eq!(body["data"]["more"], true);
+    assert_eq!(body["data"]["next_after_id"], soft[1]);
+
+    let (_, body) = post_json(
+        &app,
+        "/api/v2/server/messages/bulk",
+        &token,
+        json!({
+            "action": "retry",
+            "filter": { "status": "SoftFail", "after_id": soft[1] },
+            "limit": 2,
+        }),
+    )
+    .await;
+    assert_eq!(body["data"]["done"], 1);
+    assert_eq!(body["data"]["more"], false);
+    assert_eq!(body["data"]["next_after_id"], Value::Null);
+    for id in &soft {
+        let (_, body) = request(&app, &format!("/api/v2/server/messages/{id}"), Some(&token)).await;
+        assert_eq!(body["data"]["message"]["status"], "Pending");
+    }
+
+    // delete everything held; the soft fails are untouched
+    let (_, body) = post_json(
+        &app,
+        "/api/v2/server/messages/bulk",
+        &token,
+        json!({ "action": "delete", "filter": { "status": "Held" } }),
+    )
+    .await;
+    assert_eq!(
+        body["data"]["results"],
+        json!([{ "id": held, "result": "done" }])
+    );
+}
+
+#[tokio::test]
+async fn bulk_requests_are_validated() {
+    let (app, token, _, _) = build_two_with_domains().await;
+    let too_many: Vec<i64> = (1..=501).collect();
+    for body in [
+        json!({ "ids": [1] }),
+        json!({ "action": "archive", "ids": [1] }),
+        json!({ "action": "retry" }),
+        json!({ "action": "retry", "ids": [] }),
+        json!({ "action": "retry", "ids": too_many }),
+        json!({ "action": "retry", "ids": [1], "filter": { "status": "SoftFail" } }),
+        json!({ "action": "release", "filter": { "status": "SoftFail" } }),
+        json!({ "action": "delete", "filter": {} }),
+        json!({ "action": "retry", "filter": { "status": "SoftFail" }, "limit": 0 }),
+        json!({ "action": "retry", "filter": { "status": "SoftFail" }, "limit": 501 }),
+    ] {
+        let (code, response) =
+            post_json(&app, "/api/v2/server/messages/bulk", &token, body.clone()).await;
+        assert_eq!(code, StatusCode::UNPROCESSABLE_ENTITY, "{body}");
+        assert_eq!(response["error"]["code"], "ValidationError", "{body}");
+    }
+}
+
 #[tokio::test]
 async fn inbound_is_tenant_scoped() {
     let (app, token_a, token_b, store) = build_two_with_domains().await;

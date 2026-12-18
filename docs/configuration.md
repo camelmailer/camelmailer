@@ -667,8 +667,10 @@ its node name, role, version and last heartbeat, and for a worker the queue
 rows it holds (its lock id is its registration id). An entry not refreshed
 for `node_stale_seconds` shows as stale; a process that shuts down
 gracefully (SIGTERM or SIGINT) marks its entry stopped, so only a process
-that was killed or crashed goes stale. Entries not seen for seven days are removed. A failed registration is
-logged and retried on the next heartbeat; it never stops a process.
+that was killed or crashed goes stale. Entries stopped for more than 24 hours
+are removed, and so are entries not seen for seven days. A failed
+registration is logged and retried on the next heartbeat; it never stops a
+process.
 
 ```yaml
 cluster:
@@ -689,6 +691,15 @@ check then uses the listed address of each family instead of the detected
 one; a family that is not listed is still detected. With
 `smtp_client.skip_family_without_reverse_dns: true` the family decision
 follows the listed address too, which is the address the receiver judges.
+
+In Docker, set both per host through the environment: every new container
+gets a random host name (such as `3f4e5a6b7c8d`) and only sees its private
+network address, so without them each restart shows up as a new host with
+a `172.x` address. The bundled `docker-compose.yml` passes
+`CAMELMAILER_NODE_NAME` and `CAMELMAILER_PUBLIC_ADDRESSES` from `.env` to
+every process. An empty variable leaves the value of the config file in
+place. The topology page points at both settings when a host looks like
+this.
 
 ### `lifecycle_webhooks:` installation events
 

@@ -204,7 +204,9 @@ cluster:
 
 `public_addresses` matters when the process cannot see its public address,
 for example in a Docker bridge network where it only sees `172.18.x`. The
-reverse-DNS check then checks the listed address. `load_balancer_address` and
+reverse-DNS check then checks the listed address. In containers, also set
+`node_name`: the default is the host name, which Docker makes up anew for
+every container. `load_balancer_address` and
 `inbound_hostname` are used by the DNS checks below. The infrastructure
 dashboard and `GET /api/v2/admin/cluster` show every node as live, stale or
 stopped, and warn when live nodes run different versions.

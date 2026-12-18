@@ -813,6 +813,15 @@ impl MemoryStore {
         }
     }
 
+    /// Empty a stored message's content, as data retention does (test
+    /// seeding).
+    pub fn purge_message_content(&self, message_id: i64) {
+        let mut inner = self.inner.write().unwrap();
+        if let Some(message) = inner.messages.iter_mut().find(|m| m.id == message_id) {
+            message.raw_message.clear();
+        }
+    }
+
     /// Set a message's bounce category (the in-memory analogue of the
     /// worker persisting the classification on a terminal failure).
     pub fn set_bounce_category(&self, message_id: i64, category: crate::bounce::BounceCategory) {
@@ -1511,6 +1520,103 @@ impl MemoryStore {
         message.status = "Pending".into();
         message.held = false;
         OutboundRetry::Requeued(Box::new(message.clone()))
+    }
+
+    /// Release a held outgoing message (test read model; `Pending` outgoing
+    /// messages stand in for the queue, which here has no manual flag).
+    /// Mirrors `PgMessageSink::release_held`.
+    pub fn release_held(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> crate::server_store::OutboundRelease {
+        use crate::server_store::OutboundRelease;
+        let mut inner = self.inner.write().unwrap();
+        let Some(message) = inner
+            .messages
+            .iter_mut()
+            .find(|m| m.id == message_id && m.server_id == server_id)
+        else {
+            return OutboundRelease::NotFound;
+        };
+        if message.scope != "outgoing" {
+            return OutboundRelease::Incoming;
+        }
+        if message.status != "Held" {
+            return OutboundRelease::NotHeld {
+                status: message.status.clone(),
+            };
+        }
+        if message.raw_message.is_empty() {
+            return OutboundRelease::ContentPurged;
+        }
+        message.status = "Pending".into();
+        message.held = false;
+        OutboundRelease::Released(Box::new(message.clone()))
+    }
+
+    /// Delete a held outgoing message with its deliveries, opens, clicks and
+    /// share links (test read model). Mirrors `PgMessageSink::delete_held`.
+    pub fn delete_held(&self, server_id: Id, message_id: i64) -> crate::server_store::HeldDeletion {
+        use crate::server_store::HeldDeletion;
+        let mut inner = self.inner.write().unwrap();
+        let Some(message) = inner
+            .messages
+            .iter()
+            .find(|m| m.id == message_id && m.server_id == server_id)
+        else {
+            return HeldDeletion::NotFound;
+        };
+        if message.scope != "outgoing" {
+            return HeldDeletion::Incoming;
+        }
+        if message.status != "Held" {
+            return HeldDeletion::NotHeld {
+                status: message.status.clone(),
+            };
+        }
+        inner
+            .messages
+            .retain(|m| !(m.id == message_id && m.server_id == server_id));
+        inner.message_deliveries.retain(|(id, _)| *id != message_id);
+        inner.message_opens.retain(|(id, _)| *id != message_id);
+        inner.message_clicks.retain(|(id, _)| *id != message_id);
+        inner
+            .message_shares
+            .retain(|share| !(share.message_id == message_id && share.server_id == server_id));
+        inner.message_campaigns.remove(&message_id);
+        for other in inner.messages.iter_mut() {
+            if other.server_id == server_id && other.bounce_for_id == Some(message_id) {
+                other.bounce_for_id = None;
+            }
+        }
+        HeldDeletion::Deleted
+    }
+
+    /// Ids of a server's outgoing messages with `status` above `after_id`,
+    /// ascending, at most `limit` (test read model).
+    pub fn outgoing_ids_with_status(
+        &self,
+        server_id: Id,
+        status: &str,
+        after_id: i64,
+        limit: i64,
+    ) -> Vec<i64> {
+        let inner = self.inner.read().unwrap();
+        let mut ids: Vec<i64> = inner
+            .messages
+            .iter()
+            .filter(|m| {
+                m.server_id == server_id
+                    && m.scope == "outgoing"
+                    && m.status == status
+                    && m.id > after_id
+            })
+            .map(|m| m.id)
+            .collect();
+        ids.sort_unstable();
+        ids.truncate(limit.max(0) as usize);
+        ids
     }
 
     /// One of a server's streams by permalink.
