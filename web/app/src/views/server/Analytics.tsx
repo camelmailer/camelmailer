@@ -29,7 +29,7 @@ import {
   ChartLegendContent,
   type ChartConfig,
 } from "@/components/ui/chart"
-import { adminApi } from "@/lib/api"
+import { adminApi, type ServerAuth } from "@/lib/api"
 import {
   deliveryTimeSeries,
   DELIVERY_SERIES_COLORS,
@@ -38,7 +38,7 @@ import {
   serverApiP1,
   type DeliveryPoint,
 } from "@/lib/api-p1"
-import { firstApiCredentialKey } from "@/lib/api-extras"
+import { serverMessagingAuth } from "@/lib/api-extras"
 
 const RANGES = [
   { value: 7, label: "7d" },
@@ -283,7 +283,7 @@ function RateChart({
 }
 
 /// The dashboard body once a usable API credential is known.
-function Dashboard({ apiKey }: { apiKey: string }) {
+function Dashboard({ apiKey }: { apiKey: ServerAuth }) {
   const [days, setDays] = useState<number>(30)
 
   const series = useQuery({
@@ -414,7 +414,7 @@ export function OrgDashboard({ org }: { org: string }) {
 
   const credential = useQuery({
     queryKey: ["p1-dashboard-key", org, server?.permalink],
-    queryFn: () => firstApiCredentialKey(org, server!.permalink),
+    queryFn: () => serverMessagingAuth(org, server!.permalink),
     enabled: !!server,
   })
 

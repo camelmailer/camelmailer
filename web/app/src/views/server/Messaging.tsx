@@ -18,6 +18,7 @@ import Link from "next/link"
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query"
 import { useRouter } from "next/navigation"
 import {
+  BanIcon,
   ChevronRightIcon,
   CircleCheckIcon,
   DownloadIcon,
@@ -80,6 +81,13 @@ import { DataTable, type DataTableColumn } from "@/components/ui/data-table"
 import { Page } from "@/components/page"
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs"
 import { Textarea } from "@/components/ui/textarea"
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@/components/ui/tooltip"
+import { useAuth } from "@/lib/auth"
 import { Switch } from "@/components/ui/switch"
 import { Skeleton } from "@/components/ui/skeleton"
 import { ChartContainer, type ChartConfig } from "@/components/ui/chart"
@@ -88,6 +96,7 @@ import { cn } from "@/lib/utils"
 import {
   adminApi,
   ApiError,
+  messagingAuth,
   serverApi,
   type CampaignWithStream,
   type InsightCheck,
@@ -122,13 +131,46 @@ import {
   applicableIds,
   BULK_MESSAGE_LIMIT,
   bulkSummary,
+  canChangeMessages,
   filterActionsFor,
   runFilterAction,
+  VIEWER_ACTION_HINT,
   type BulkMessageAction,
 } from "@/lib/message-bulk"
 
 function errorToast(err: unknown, fallback: string) {
   toast.error(err instanceof ApiError ? err.message : fallback)
+}
+
+/// Whether the signed-in user may retry, release, cancel or delete messages
+/// of `org`'s servers: members and above. Viewers may not; the server
+/// refuses them too, this only keeps the buttons honest.
+function useCanChangeMessages(org: string): boolean {
+  const { me } = useAuth()
+  if (!me) return false
+  if (me.user.admin) return true
+  return canChangeMessages(me.memberships.find((m) => m.organization.permalink === org)?.role)
+}
+
+/// A message action button that a viewer sees disabled, with a tooltip
+/// saying why.
+function MessageActionButton({
+  allowed,
+  ...props
+}: ComponentProps<typeof Button> & { allowed: boolean }) {
+  if (allowed) return <Button {...props} />
+  return (
+    <TooltipProvider>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span tabIndex={0} className="inline-flex">
+            <Button {...props} disabled onClick={undefined} />
+          </span>
+        </TooltipTrigger>
+        <TooltipContent>{VIEWER_ACTION_HINT}</TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
+  )
 }
 
 /// A lifecycle event pill using the shared color semantics (no
@@ -967,9 +1009,18 @@ function EventTimeline({
     .filter((d) => d.status !== "Sent" && d.status !== "Delivered")
     .slice(-1)[0]
 
+  const cancelled = deliveries.filter((d) => d.status === "HoldCancelled").slice(-1)[0]
   const middle: TimelineStage = message.held
     ? { key: "held", label: "Held", at: message.created_at, reached: true, tone: "bad" }
-    : failed
+    : message.status === "HoldCancelled"
+      ? {
+          key: "cancelled",
+          label: "Hold cancelled",
+          at: cancelled ? deliveryTime(cancelled) : message.created_at,
+          reached: true,
+          tone: "bad",
+        }
+      : failed
       ? {
           key: "bounced",
           label: "Bounced",
@@ -1296,7 +1347,19 @@ export function MessageDetailPage({
   const m = message.data?.message
   const canRetry = !!m && actionApplies("retry", m)
   const isHeld = !!m && actionApplies("release", m)
+  const mayChange = useCanChangeMessages(org)
   const [confirmRelease, setConfirmRelease] = useState(false)
+  const [confirmCancel, setConfirmCancel] = useState(false)
+  const cancelHold = useMutation({
+    mutationFn: () => api.cancelHold(id),
+    onSuccess: () => {
+      toast.success("Hold cancelled. The message will not be sent.")
+      queryClient.invalidateQueries({ queryKey: ["sapi-message", id] })
+      queryClient.invalidateQueries({ queryKey: ["sapi-deliveries", id] })
+      queryClient.invalidateQueries({ queryKey: ["sapi-messages"] })
+    },
+    onError: (err) => errorToast(err, "Cancelling the hold failed"),
+  })
   const [confirmDelete, setConfirmDelete] = useState(false)
   const router = useRouter()
   const release = useMutation({
@@ -1350,13 +1413,20 @@ export function MessageDetailPage({
           action={
             <div className="flex gap-2">
               {canRetry && (
-                <Button variant="outline" size="sm" onClick={startRetry} disabled={retry.isPending}>
+                <MessageActionButton
+                  allowed={mayChange}
+                  variant="outline"
+                  size="sm"
+                  onClick={startRetry}
+                  disabled={retry.isPending}
+                >
                   <RefreshCwIcon className="size-4" /> {retry.isPending ? "Retrying…" : "Retry now"}
-                </Button>
+                </MessageActionButton>
               )}
               {isHeld && (
                 <>
-                  <Button
+                  <MessageActionButton
+                    allowed={mayChange}
                     variant="outline"
                     size="sm"
                     onClick={() => setConfirmRelease(true)}
@@ -1364,15 +1434,26 @@ export function MessageDetailPage({
                   >
                     <SendHorizontalIcon className="size-4" />{" "}
                     {release.isPending ? "Releasing…" : "Release"}
-                  </Button>
-                  <Button
+                  </MessageActionButton>
+                  <MessageActionButton
+                    allowed={mayChange}
+                    variant="outline"
+                    size="sm"
+                    onClick={() => setConfirmCancel(true)}
+                    disabled={cancelHold.isPending}
+                  >
+                    <BanIcon className="size-4" />{" "}
+                    {cancelHold.isPending ? "Cancelling…" : "Cancel hold"}
+                  </MessageActionButton>
+                  <MessageActionButton
+                    allowed={mayChange}
                     variant="outline"
                     size="sm"
                     onClick={() => setConfirmDelete(true)}
                     disabled={remove.isPending}
                   >
                     <Trash2Icon className="size-4" /> Delete
-                  </Button>
+                  </MessageActionButton>
                 </>
               )}
               <Button variant="outline" size="sm" onClick={() => setSharing(true)}>
@@ -1404,6 +1485,17 @@ export function MessageDetailPage({
         description="It was held and not sent. Released, it goes into the queue and is sent without the check that held it, even if the recipient is on the suppression list."
         confirmLabel="Release"
         onConfirm={() => release.mutateAsync().then(
+          () => undefined,
+          () => undefined, // already shown by onError
+        )}
+      />
+      <ConfirmDialog
+        open={confirmCancel}
+        onOpenChange={setConfirmCancel}
+        title="Cancel the hold on this message?"
+        description="The message will not be sent. It stays in the history marked as hold cancelled, and it cannot be released afterwards."
+        confirmLabel="Cancel hold"
+        onConfirm={() => cancelHold.mutateAsync().then(
           () => undefined,
           () => undefined, // already shown by onError
         )}
@@ -1444,6 +1536,7 @@ const STATUS_FILTERS = [
   { value: "Sent", label: "Delivered" },
   { value: "Pending", label: "Queued" },
   { value: "Held", label: "Held" },
+  { value: "HoldCancelled", label: "Hold cancelled" },
   { value: "Bounced", label: "Bounced" },
   { value: "SoftFail", label: "Soft fail" },
   { value: "HardFail", label: "Hard fail" },
@@ -1506,6 +1599,7 @@ export function Messages({ api }: { api: Api }) {
   const [confirming, setConfirming] = useState<BulkIntent | null>(null)
   const [running, setRunning] = useState(false)
   const filterActions = filterActionsFor(status, scope)
+  const mayChange = useCanChangeMessages(org)
 
   async function runBulk(intent: BulkIntent) {
     setRunning(true)
@@ -1705,15 +1799,16 @@ export function Messages({ api }: { api: Api }) {
         </Select>
         <div className="ml-auto flex flex-wrap gap-2">
           {filterActions.map((action) => (
-            <Button
+            <MessageActionButton
               key={action}
+              allowed={mayChange}
               variant="outline"
               size="sm"
               disabled={running || rows.length === 0}
               onClick={() => startBulk({ action })}
             >
               {BULK_ACTION_ICON[action]} {FILTER_ACTION_LABEL[action]}
-            </Button>
+            </MessageActionButton>
           ))}
           <Button
             variant="outline"
@@ -1762,12 +1857,13 @@ export function Messages({ api }: { api: Api }) {
           initialPageSize={20}
           getRowId={(m) => String(m.id)}
           bulkActions={(selected, clear) =>
-            (["retry", "release", "delete"] as const).map((action) => {
+            (["retry", "release", "cancel", "delete"] as const).map((action) => {
               const ids = applicableIds(action, selected)
               if (ids.length === 0) return null
               return (
-                <Button
+                <MessageActionButton
                   key={action}
+                  allowed={mayChange}
                   variant={action === "delete" ? "destructive" : "outline"}
                   size="sm"
                   className="h-7"
@@ -1775,7 +1871,7 @@ export function Messages({ api }: { api: Api }) {
                   onClick={() => startBulk({ action, ids, clear })}
                 >
                   {BULK_ACTION_ICON[action]} {BULK_ACTION_LABEL[action]} {ids.length}
-                </Button>
+                </MessageActionButton>
               )
             })
           }
@@ -1785,12 +1881,8 @@ export function Messages({ api }: { api: Api }) {
         open={confirming !== null}
         onOpenChange={(open) => !open && setConfirming(null)}
         title={confirming ? bulkConfirmTitle(confirming) : ""}
-        description={
-          confirming?.action === "delete"
-            ? "The messages, their content and their delivery history are removed for good. They will not be sent."
-            : "Released messages go into the queue and are sent without the check that held them, even if a recipient is on the suppression list."
-        }
-        confirmLabel={confirming?.action === "delete" ? "Delete" : "Release"}
+        description={confirming ? BULK_CONFIRM_TEXT[confirming.action] : ""}
+        confirmLabel={confirming ? BULK_CONFIRM_LABEL[confirming.action] : ""}
         onConfirm={async () => {
           if (confirming) await runBulk(confirming)
         }}
@@ -1806,27 +1898,54 @@ type BulkIntent = { action: BulkMessageAction; ids?: number[]; clear?: () => voi
 const BULK_ACTION_LABEL: Record<BulkMessageAction, string> = {
   retry: "Retry",
   release: "Release",
+  cancel: "Cancel hold",
   delete: "Delete",
 }
 
 const FILTER_ACTION_LABEL: Record<BulkMessageAction, string> = {
   retry: "Retry all soft-failed",
   release: "Release all held",
+  cancel: "Cancel all held",
   delete: "Delete all held",
 }
 
 const BULK_ACTION_ICON: Record<BulkMessageAction, ReactNode> = {
   retry: <RefreshCwIcon className="size-4" />,
   release: <SendHorizontalIcon className="size-4" />,
+  cancel: <BanIcon className="size-4" />,
   delete: <Trash2Icon className="size-4" />,
+}
+
+const BULK_CONFIRM_LABEL: Record<BulkMessageAction, string> = {
+  retry: "Retry",
+  release: "Release",
+  cancel: "Cancel hold",
+  delete: "Delete",
+}
+
+const BULK_CONFIRM_TEXT: Record<BulkMessageAction, string> = {
+  retry: "The messages go back into the queue and are sent again.",
+  release:
+    "Released messages go into the queue and are sent without the check that held them, even if a recipient is on the suppression list.",
+  cancel:
+    "The messages will not be sent. They stay in the history marked as hold cancelled and cannot be released afterwards.",
+  delete:
+    "The messages, their content and their delivery history are removed for good. They will not be sent.",
 }
 
 /// The other filters (tag, stream, search, time) narrow the list only; the
 /// "all" actions reach every held message of the server, and say so.
 function bulkConfirmTitle(intent: BulkIntent): string {
+  const n = intent.ids?.length ?? 0
+  const noun = n === 1 ? "message" : "messages"
+  if (intent.action === "cancel") {
+    return intent.ids
+      ? `Cancel the hold on ${n} ${noun}?`
+      : "Cancel the hold on every held message of this server?"
+  }
   const verb = intent.action === "delete" ? "Delete" : "Release"
   if (!intent.ids) return `${verb} every held message of this server?`
-  return `${verb} ${intent.ids.length} held ${intent.ids.length === 1 ? "message" : "messages"}?`
+  return `${verb} ${n} held ${noun}?`
 }
 
 // ------------------------------------------------------------ API logs
@@ -4131,9 +4250,8 @@ export function MessagingApiProvider({
     queryFn: () => adminApi.credentials(org, server).list(),
   })
   const apiKey = useMemo(
-    () =>
-      credentials.data?.credentials.find((c) => c.type === "API" && !c.hold)?.key ?? null,
-    [credentials.data],
+    () => messagingAuth(credentials.data?.credentials, org, server),
+    [credentials.data, org, server],
   )
   const api = useMemo(() => (apiKey ? serverApi(apiKey) : null), [apiKey])
   const apiP1 = useMemo(() => (apiKey ? serverApiP1(apiKey) : null), [apiKey])
