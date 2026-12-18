@@ -7,6 +7,8 @@
 // Auth: user sessions send `Authorization: Bearer <token>`; the messaging
 // endpoints of a mail server send `X-Server-API-Key` instead.
 
+import type { BulkMessagesRequest, BulkMessagesResponse } from "@/lib/message-bulk"
+
 const BASE_URL: string = process.env.NEXT_PUBLIC_API_URL ?? ""
 
 const TOKEN_KEY = "camelmailer.session_token"
@@ -569,6 +571,33 @@ export type PasskeyCredential = {
 }
 
 export type Pagination = { page: number; per_page: number; total: number; total_pages: number }
+
+/// One outgoing recipient over a time window (`GET /api/v2/server/recipients`).
+export type Recipient = {
+  address: string
+  messages: number
+  sent: number
+  pending: number
+  held: number
+  soft_fail: number
+  hard_fail: number
+  bounced: number
+  opens: number
+  clicks: number
+  first_message_at: string
+  last_message_at: string
+  latest_status: string
+  latest_message_id: number
+}
+
+export type RecipientWindow = { from: string; to: string }
+
+export type RecipientList = {
+  recipients: Recipient[]
+  window: RecipientWindow
+  totals: { recipients: number; messages: number }
+  pagination: Pagination
+}
 
 // DMARC monitoring
 export type HealthStatus = "ok" | "warning" | "missing"
@@ -1355,6 +1384,14 @@ export function serverApi(key: string) {
         h,
       ),
     message: (id: number) => api.get<{ message: Message }>(`/api/v2/server/messages/${id}`, h),
+    // Distinct outgoing recipients over a time window, paged by the server.
+    recipients: (params = "") =>
+      api.get<RecipientList>(`/api/v2/server/recipients${params}`, h),
+    recipient: (address: string, params = "") =>
+      api.get<{ recipient: Recipient; window: RecipientWindow }>(
+        `/api/v2/server/recipients/${encodeURIComponent(address)}${params}`,
+        h,
+      ),
     deliveries: (id: number) =>
       api.get<{ deliveries: Delivery[] }>(`/api/v2/server/messages/${id}/deliveries`, h),
     raw: (id: number) => api.get<{ raw: string }>(`/api/v2/server/messages/${id}/raw`, h),
@@ -1365,6 +1402,20 @@ export function serverApi(key: string) {
     // Send an outgoing message again now (Pending / SoftFail / HardFail).
     retry: (id: number) =>
       api.post<{ message: Message; requeued: boolean }>(`/api/v2/server/messages/${id}/retry`, {}, h),
+    // Send a held outgoing message after all; the check that held it is
+    // skipped for this release.
+    release: (id: number) =>
+      api.post<{ message: Message; released: boolean }>(
+        `/api/v2/server/messages/${id}/release`,
+        {},
+        h,
+      ),
+    // Delete a held outgoing message with everything recorded for it.
+    deleteHeld: (id: number) =>
+      api.delete<{ id: number; deleted: boolean }>(`/api/v2/server/messages/${id}`, h),
+    // Retry, release or delete many messages, by ids or by status filter.
+    bulk: (body: BulkMessagesRequest) =>
+      api.post<BulkMessagesResponse>("/api/v2/server/messages/bulk", body, h),
     // inbound queue management — the endpoint returns the rows under the
     // "inbound" key (not "messages"), matching the server API contract.
     inbound: (params = "") =>

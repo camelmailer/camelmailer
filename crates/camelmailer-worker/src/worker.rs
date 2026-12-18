@@ -1252,14 +1252,20 @@ impl Worker {
         // Suppression list check (tenant-scoped, RLS-protected). Stream-aware:
         // a server-wide (stream_id NULL) or this-stream suppression blocks it,
         // so a broadcast opt-out never holds transactional mail.
-        if camelmailer_core::ServerStore::address_suppressed(
-            &self.store,
-            message.server_id,
-            &message.rcpt_to,
-            message.stream_id,
-        )
-        .await
-        .map_err(|e| sqlx::Error::Protocol(e.to_string()))?
+        //
+        // A row a person released by hand (`queued.manual`) skips every check
+        // that holds mail, as in Postal's `hold_if_*` steps: the person saw
+        // the hold and chose to send anyway. Any later hold check (server
+        // mode, for example) has to test `queued.manual` the same way.
+        if !queued.manual
+            && camelmailer_core::ServerStore::address_suppressed(
+                &self.store,
+                message.server_id,
+                &message.rcpt_to,
+                message.stream_id,
+            )
+            .await
+            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?
         {
             let details = "recipient is on the suppression list";
             let payload = self.message_payload(message, details);
@@ -1291,12 +1297,16 @@ impl Worker {
         // pool. A retry queues the message again and is held again. A failed
         // server lookup is an error (the row is retried later) rather than a
         // send, so a Development server's mail cannot leak while the
-        // database is unhealthy.
-        let server = self
-            .store
-            .server_async(message.server_id)
-            .await
-            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?;
+        // database is unhealthy. A message a person released by hand
+        // (`queued.manual`) is sent, as Postal does for a manual release.
+        let server = if queued.manual {
+            None
+        } else {
+            self.store
+                .server_async(message.server_id)
+                .await
+                .map_err(|e| sqlx::Error::Protocol(e.to_string()))?
+        };
         if server.is_some_and(|server| server.mode == camelmailer_core::ServerMode::Development) {
             let details = DEVELOPMENT_MODE_HOLD_DETAILS;
             tracing::info!(
@@ -2272,6 +2282,11 @@ impl Worker {
             .unwrap_or_else(|| message.raw_message.clone()))
     }
 
+    /// Payload of the four delivery events (`MessageSent`, `MessageDelayed`,
+    /// `MessageDeliveryFailed`, `MessageHeld`). `message_id` (the RFC 5322
+    /// `Message-ID`, without angle brackets, as in the bounce and tracking
+    /// events) and `tag` let a receiver correlate an event with the message it
+    /// submitted over SMTP, where no CamelMailer id is returned.
     fn message_payload(&self, message: &StoredMessage, details: &str) -> serde_json::Value {
         json!({
             "message": {
@@ -2281,6 +2296,8 @@ impl Worker {
                 "mail_from": message.mail_from,
                 "scope": message.scope,
                 "bounce": message.bounce,
+                "message_id": postal_webhook_message_id(message.message_id_header.as_deref()),
+                "tag": message.tag,
             },
             "details": details,
         })

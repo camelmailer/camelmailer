@@ -327,8 +327,14 @@ pub trait AdminStore: Send + Sync {
     async fn mark_node_stopped(&self, instance_id: &str, role: &str) -> Result<(), StoreError>;
     /// Every registered process, by node name, role and start time.
     async fn list_cluster_nodes(&self) -> Result<Vec<ClusterNode>, StoreError>;
-    /// Remove entries not seen for `days` days; returns how many.
-    async fn prune_cluster_nodes(&self, days: u32) -> Result<u64, StoreError>;
+    /// Remove entries not seen for `unseen_days` days, and entries stopped
+    /// more than `stopped_hours` hours ago (a process that shut down
+    /// gracefully, such as a replaced container); returns how many.
+    async fn prune_cluster_nodes(
+        &self,
+        unseen_days: u32,
+        stopped_hours: u32,
+    ) -> Result<u64, StoreError>;
     /// The queue rows each worker holds right now (delivery queue, webhook
     /// queue, lifecycle outbox), by lock id.
     async fn cluster_leases(&self) -> Result<Vec<NodeLeases>, StoreError>;
@@ -1479,13 +1485,19 @@ impl AdminStore for crate::store::MemoryStore {
         Ok(nodes)
     }
 
-    async fn prune_cluster_nodes(&self, days: u32) -> Result<u64, StoreError> {
+    async fn prune_cluster_nodes(
+        &self,
+        unseen_days: u32,
+        stopped_hours: u32,
+    ) -> Result<u64, StoreError> {
         let mut inner = self.inner.write().unwrap();
-        let cutoff = chrono::Utc::now() - chrono::Duration::days(i64::from(days));
+        let now = chrono::Utc::now();
+        let unseen = now - chrono::Duration::days(i64::from(unseen_days));
+        let stopped = now - chrono::Duration::hours(i64::from(stopped_hours));
         let before = inner.cluster_nodes.len();
-        inner
-            .cluster_nodes
-            .retain(|_, node| node.last_seen_at >= cutoff);
+        inner.cluster_nodes.retain(|_, node| {
+            node.last_seen_at >= unseen && node.stopped_at.is_none_or(|at| at >= stopped)
+        });
         Ok((before - inner.cluster_nodes.len()) as u64)
     }
 
@@ -1985,5 +1997,45 @@ mod tests {
             surviving.endpoint_url.as_deref(),
             Some("https://hook.example/inbound")
         );
+    }
+
+    /// The same rule as the Postgres test: stopped entries go after
+    /// `stopped_hours`, the others after `unseen_days` without a heartbeat.
+    #[tokio::test]
+    async fn cluster_nodes_are_pruned_when_stopped_or_long_unseen() {
+        let store = MemoryStore::new();
+        for id in ["web-live", "web-stopped", "web-gone"] {
+            store
+                .register_node(&NodeRegistration {
+                    instance_id: id.into(),
+                    role: "web".into(),
+                    node_name: "mail-1".into(),
+                    version: "1.0.0".into(),
+                    details: serde_json::json!({}),
+                })
+                .await
+                .unwrap();
+        }
+        store.mark_node_stopped("web-stopped", "web").await.unwrap();
+        assert_eq!(store.prune_cluster_nodes(7, 24).await.unwrap(), 0);
+        {
+            let mut inner = store.inner.write().unwrap();
+            let now = chrono::Utc::now();
+            let key = |id: &str| (id.to_string(), "web".to_string());
+            inner
+                .cluster_nodes
+                .get_mut(&key("web-stopped"))
+                .unwrap()
+                .stopped_at = Some(now - chrono::Duration::hours(25));
+            inner
+                .cluster_nodes
+                .get_mut(&key("web-gone"))
+                .unwrap()
+                .last_seen_at = now - chrono::Duration::days(8);
+        }
+        assert_eq!(store.prune_cluster_nodes(7, 24).await.unwrap(), 2);
+        let left = store.list_cluster_nodes().await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].instance_id, "web-live");
     }
 }

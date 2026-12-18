@@ -51,6 +51,7 @@ tags:
   - name: Messages
   - name: Inbound
   - name: Stats
+  - name: Recipients
   - name: Streams
   - name: Templates
   - name: DMARC
@@ -84,6 +85,29 @@ paths:
                 properties:
                   status: { type: string, example: ok }
                   version: { type: string, example: "3.3.4" }
+  /track/verify/{token}:
+    get:
+      tags: [Domains]
+      summary: HTTP proof of a track domain
+      description: >-
+        Public and unauthenticated. Answers `204` with the header
+        `X-Camelmailer-Track-Proof` when `token` was made by this installation
+        (from its signing key and a track domain's id and name), `404` for
+        anything else or when the installation has no signing key. Track
+        domain verification fetches this path on the track domain when its
+        CNAME does not point here, so a track domain served by a reverse
+        proxy that forwards `/track/*` verifies too. Records nothing.
+      parameters:
+        - { name: token, in: path, required: true, schema: { type: string } }
+      responses:
+        "204":
+          description: A token of this installation
+          headers:
+            X-Camelmailer-Track-Proof:
+              description: The answer the verifying server checks.
+              schema: { type: string }
+        "404":
+          description: Not a token of this installation
 
   # ---------------------------------------------------------- messaging
   /api/v2/server/:
@@ -164,6 +188,7 @@ paths:
         - { name: status, in: query, schema: { type: string } }
         - { name: tag, in: query, schema: { type: string } }
         - { name: query, in: query, description: Substring match on subject / addresses, schema: { type: string } }
+        - { name: rcpt_to, in: query, description: Exactly this recipient address, compared case-insensitively, schema: { type: string } }
         - { name: stream, in: query, description: Message-stream permalink, schema: { type: string } }
       responses:
         "200":
@@ -254,6 +279,52 @@ paths:
         "401": { $ref: "#/components/responses/Unauthorized" }
         "409": { $ref: "#/components/responses/Conflict" }
 
+  /api/v2/server/messages/bulk:
+    post:
+      tags: [Messages]
+      summary: Retry, release or delete many outgoing messages
+      description: |
+        Give an `action` and either `ids` (at most 500) or a `filter` with a
+        `status` the action applies to (`Pending`, `SoftFail`, `HardFail` for
+        `retry`; `Held` for `release` and `delete`). A filter request acts on
+        at most `limit` matching messages (1 to 500, default 500) in id order;
+        when more match it answers `more: true` and `next_after_id`, to be sent
+        back as `filter.after_id`. Each message is handled on its own and
+        reported as `done`, or `skipped` with the error code the
+        single-message endpoint would answer. Returns
+        `{ action, results: [{ id, result, reason?, message? }], done, skipped, more, next_after_id }`.
+      security: [{ ServerApiKey: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [action]
+              properties:
+                action:
+                  type: string
+                  enum: [retry, release, delete]
+                ids:
+                  type: array
+                  maxItems: 500
+                  items: { type: integer, format: int64 }
+                filter:
+                  type: object
+                  required: [status]
+                  properties:
+                    status:
+                      type: string
+                      enum: [Pending, SoftFail, HardFail, Held]
+                    after_id: { type: integer, format: int64 }
+                limit:
+                  type: integer
+                  minimum: 1
+                  maximum: 500
+                  default: 500
+      responses:
+        "200": { $ref: "#/components/responses/Success" }
+        "422": { $ref: "#/components/responses/ValidationError" }
   /api/v2/server/messages/{id}:
     get:
       tags: [Messages]
@@ -263,6 +334,25 @@ paths:
       responses:
         "200": { $ref: "#/components/responses/Success" }
         "404": { $ref: "#/components/responses/NotFound" }
+    delete:
+      tags: [Messages]
+      summary: Delete a held outgoing message
+      description: |
+        Removes a `Held` outgoing message with its deliveries, opens, clicks,
+        tracking tokens, queue entry and share links. Returns
+        `{ id, deleted: true }`.
+      security: [{ ServerApiKey: [] }]
+      parameters: [{ $ref: "#/components/parameters/MessageId" }]
+      responses:
+        "200": { $ref: "#/components/responses/Success" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: |
+            `MessageNotHeld` for a message that is not held;
+            `MessageNotOutgoing` for an incoming message.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
   /api/v2/server/messages/{id}/deliveries:
     get:
       tags: [Messages]
@@ -289,6 +379,28 @@ paths:
         "409":
           description: |
             `MessageNotRetryable` for a delivered, bounced or held message;
+            `MessageContentPurged` when data retention removed its content.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/ErrorEnvelope" }
+  /api/v2/server/messages/{id}/release:
+    post:
+      tags: [Messages]
+      summary: Release a held outgoing message
+      description: |
+        Puts a `Held` outgoing message back into the queue as a manual
+        release with a fresh attempt count. The worker skips the checks that
+        hold mail (the suppression list) for it. Returns
+        `{ message, released: true }`.
+      security: [{ ServerApiKey: [] }]
+      parameters: [{ $ref: "#/components/parameters/MessageId" }]
+      responses:
+        "200": { $ref: "#/components/responses/Success" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "409":
+          description: |
+            `MessageNotHeld` for a message that is not held;
+            `MessageNotOutgoing` for an incoming message;
             `MessageContentPurged` when data retention removed its content.
           content:
             application/json:
@@ -436,6 +548,92 @@ paths:
                         type: object
                         properties:
                           stats: { $ref: "#/components/schemas/Stats" }
+  /api/v2/server/recipients:
+    get:
+      tags: [Recipients]
+      summary: List recipients
+      description: |
+        The distinct outgoing recipients of the server in a time window,
+        grouped by address (case-insensitive), with message counts per
+        outcome, opens, clicks and the status of the latest message.
+
+        The window is `from` to `to` on the message creation time. `to`
+        defaults to now and `from` to 30 days before `to`. A window may
+        span at most 365 days; a longer or reversed one answers
+        `422 ValidationError`. `totals` covers every recipient that matches
+        the filters, across all pages.
+      security: [{ ServerApiKey: [] }]
+      parameters:
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: query, in: query, description: Substring of the address (case-insensitive), schema: { type: string } }
+        - name: status
+          in: query
+          description: Only recipients whose latest message in the window has this status
+          schema: { type: string, enum: [Pending, Sent, SoftFail, HardFail, Held, Bounced] }
+        - name: sort
+          in: query
+          description: "`last_activity` (most recent message first, the default) or `messages` (most messages first)"
+          schema: { type: string, enum: [last_activity, messages], default: last_activity }
+        - { name: page, in: query, schema: { type: integer, minimum: 1 } }
+        - { name: per_page, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 25 } }
+      responses:
+        "200":
+          description: Recipients
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          recipients:
+                            type: array
+                            items: { $ref: "#/components/schemas/Recipient" }
+                          window: { $ref: "#/components/schemas/RecipientWindow" }
+                          totals:
+                            type: object
+                            properties:
+                              recipients: { type: integer, description: Recipients matching the filters }
+                              messages: { type: integer, description: Messages to those recipients in the window }
+                          pagination: { $ref: "#/components/schemas/Pagination" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "422": { $ref: "#/components/responses/ValidationError" }
+  /api/v2/server/recipients/{address}:
+    get:
+      tags: [Recipients]
+      summary: Show one recipient
+      description: >
+        The counts for one address (case-insensitive) in a time window, with
+        the same window rules as the list. An address without an outgoing
+        message in the window answers `404`. List its messages with
+        `GET /api/v2/server/messages?scope=outgoing&rcpt_to=<address>`.
+      security: [{ ServerApiKey: [] }]
+      parameters:
+        - { name: address, in: path, required: true, description: The address, URL-encoded, schema: { type: string } }
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+      responses:
+        "200":
+          description: Recipient
+          content:
+            application/json:
+              schema:
+                allOf:
+                  - $ref: "#/components/schemas/SuccessEnvelope"
+                  - type: object
+                    properties:
+                      data:
+                        type: object
+                        properties:
+                          recipient: { $ref: "#/components/schemas/Recipient" }
+                          window: { $ref: "#/components/schemas/RecipientWindow" }
+        "401": { $ref: "#/components/responses/Unauthorized" }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/ValidationError" }
   /api/v2/server/stats/deliveries:
     get:
       tags: [Stats]
@@ -2512,7 +2710,8 @@ paths:
         Per-server click/open tracking domains. A verified track domain
         takes precedence over the installation-wide `dns.track_domain` for
         this server's outgoing mail; each entry carries the `cname_record`
-        to publish (the domain must CNAME to this installation).
+        to publish and the `http_check_url` the HTTP check fetches (null
+        without an installation signing key).
       security: [{ AdminApiKey: [] }, { SessionToken: [] }]
       parameters:
         - { $ref: "#/components/parameters/Org" }
@@ -2562,12 +2761,18 @@ paths:
   /api/v2/admin/organizations/{org}/servers/{server}/track_domains/{id}/verify:
     post:
       tags: [Domains]
-      summary: Verify a track domain via its CNAME
+      summary: Verify a track domain by CNAME or HTTP check
       description: >-
-        Resolves the domain's CNAME live; it must point at this
+        Resolves the domain's CNAME live; when it points at this
         installation (the web hostname or the installation-wide track
-        domain). Machine keys may skip the check with `{"force": true}`,
-        exactly like sending-domain verification.
+        domain) the domain is verified. Otherwise the server fetches
+        `http_check_url` (`GET /track/verify/{token}` on the track domain,
+        public addresses only, same-host redirects only, 5 second timeout)
+        and verifies the domain when this installation answers, which is the
+        case behind a reverse proxy that forwards `/track/*`. The 422 error
+        names both options and what each check found. Machine keys may skip
+        the checks with `{"force": true}`, exactly like sending-domain
+        verification.
       security: [{ AdminApiKey: [] }, { SessionToken: [] }]
       parameters:
         - { $ref: "#/components/parameters/Org" }
@@ -3143,6 +3348,24 @@ paths:
                             seconds_since_seen: { type: integer }
                             stopped_at: { type: string, format: date-time, nullable: true }
                             details: { type: object }
+                            addresses:
+                              type: array
+                              items: { type: string }
+                              description: >-
+                                `cluster.public_addresses` of the process, else the addresses it
+                                detected itself.
+                            address_source: { type: string, enum: [configured, detected], nullable: true }
+                            hints:
+                              type: array
+                              description: >-
+                                Settings to configure: `private_addresses` when every address is
+                                private, loopback or link-local; `container_host_name` when the node
+                                name is a container id and `cluster.node_name` is not set.
+                              items:
+                                type: object
+                                properties:
+                                  code: { type: string, enum: [private_addresses, container_host_name] }
+                                  message: { type: string }
                             leases:
                               type: object
                               nullable: true
@@ -3183,14 +3406,17 @@ paths:
       summary: DNS checks with the exact expected records
       description: >-
         Checks the DNS the installation depends on and names the exact record each check
-        expects: A/AAAA of `cluster.inbound_hostname` on the load balancer (or the live SMTP
-        nodes), PTR, forward-confirmed reverse DNS and EHLO of every sending address (IP pool
+        expects: A/AAAA of `cluster.inbound_hostname` (else `camelmailer.smtp_hostname`, named as a
+        fallback) on the load balancer (or the live SMTP nodes), that `camelmailer.web_hostname`
+        and `camelmailer.smtp_hostname` resolve, PTR, forward-confirmed reverse DNS and EHLO of every sending address (IP pool
         addresses and the `cluster.public_addresses` of live workers), then by domain role: the
         return-path domain (SPF against every sending address, MX on the installation), every
         verified sending domain (at most 100: SPF against every sending address, the DKIM record
         at `<selector>._domainkey.<domain>` carrying the key the worker signs with, a DMARC record
         with `p=none` as a warning), every domain with an inbound route (MX on the installation),
-        and the tracking host name. Each check has `status` ok / warn / fail, `found`, `expected` and copyable
+        and the tracking host name. Host names left at an example default (`*.example.com`) are
+        not checked; `missing_configuration` lists every setting a complete check still needs.
+        Each check has `status` ok / warn / fail, `found`, `expected` and copyable
         `instructions`; `instructions` at the top level lists every record to set once. Read-only.
         The result is reused for 60 seconds unless `refresh=1`. Global administrators only.
       security: [{ AdminApiKey: [] }, { SessionToken: [] }]
@@ -3875,6 +4101,14 @@ components:
             fail: { type: integer }
         instructions: { type: array, items: { type: string } }
         truncated_domains: { type: integer }
+        missing_configuration:
+          type: array
+          description: Settings a complete check needs and does not have, with what is left out.
+          items:
+            type: object
+            properties:
+              setting: { type: string, example: cluster.inbound_hostname }
+              detail: { type: string }
         checked_at: { type: string, format: date-time }
         cached: { type: boolean }
         groups:
@@ -4303,6 +4537,28 @@ components:
             pass: { type: integer }
             pass_rate: { type: number }
 
+    Recipient:
+      type: object
+      properties:
+        address: { type: string, description: The address as written on the latest message }
+        messages: { type: integer }
+        sent: { type: integer }
+        pending: { type: integer }
+        held: { type: integer }
+        soft_fail: { type: integer }
+        hard_fail: { type: integer }
+        bounced: { type: integer }
+        opens: { type: integer, description: Open-tracking pixel loads }
+        clicks: { type: integer, description: Tracked link clicks }
+        first_message_at: { type: string, format: date-time }
+        last_message_at: { type: string, format: date-time }
+        latest_status: { type: string, enum: [Pending, Sent, SoftFail, HardFail, Held, Bounced] }
+        latest_message_id: { type: integer }
+    RecipientWindow:
+      type: object
+      properties:
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
     Pagination:
       type: object
       properties:

@@ -7,14 +7,13 @@
 //! parallel without interfering.
 
 use camelmailer_core::{
-    AdminStore, CredentialType, DomainOwner, IdempotencyRequest, ImportClick, ImportDelivery,
-    ImportEvent, ImportMessage, MessageFilter, MessageScope, NewOrgEmailDomain,
+    AdminStore, CredentialType, DomainOwner, HeldDeletion, IdempotencyRequest, ImportClick,
+    ImportDelivery, ImportEvent, ImportMessage, MessageFilter, MessageScope, NewOrgEmailDomain,
     NewOrgSsoConnection, NewOrganization, NewRoute, NewServer, NewWebhook, OrgSsoConnectionUpdate,
-    OrgSsoStore, OutboundRetry, QueuedMessage, Role, RouteMode, SendPlanItem, ServerMode,
-    ServerStore, SsoKind, Store, StoreSendOutcome, TrackingStore, TrackingTarget,
+    OrgSsoStore, OutboundRelease, OutboundRetry, QueuedMessage, Role, RouteMode, SendPlanItem,
+    ServerMode, ServerStore, SsoKind, Store, StoreSendOutcome, TrackingStore, TrackingTarget,
 };
 use camelmailer_db::{PgMessageSink, PgStore};
-use rand::RngExt;
 use sqlx::{PgPool, Postgres, Row};
 
 fn base_url() -> Option<String> {
@@ -33,107 +32,18 @@ macro_rules! require_db {
     };
 }
 
-/// How old a `cm_test_*` database must be before the sweep drops it. Long
-/// enough that a suite running concurrently is never touched.
-const STALE_TEST_DATABASE_SECS: u64 = 3600;
+mod support {
+    pub mod test_database;
+}
+use support::test_database::TestDatabase;
 
-/// Seconds since the epoch, used to stamp throwaway database names.
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0)
+/// Create a throwaway database with `max_connections` pool connections. The
+/// returned guard drops the database; keep it alive for the whole test.
+async fn test_pool_with_connections(base: &str, max_connections: u32) -> (TestDatabase, PgPool) {
+    TestDatabase::create(base, max_connections).await
 }
 
-/// Drop `cm_test_*` databases left behind by earlier runs, once per process.
-///
-/// No test drops its own database: a panicking test would skip the cleanup
-/// and `Drop` cannot await. Sweeping at the start is the one place that runs
-/// regardless of how the previous run ended. CI never saw the leak because
-/// every run gets a fresh container, but repeating the suite locally
-/// accumulates one database per test per run until the disk fills and
-/// PostgreSQL answers `53100: No space left on device`.
-///
-/// The age comes from the name rather than the catalog, because
-/// `pg_database` has no creation timestamp and `pg_stat_file` needs
-/// privileges the test role deliberately lacks (it is NOSUPERUSER so the
-/// row-level-security tests are meaningful). A name without a parseable
-/// stamp predates this scheme and counts as stale. Failures are ignored:
-/// another process may hold a connection, which is not this run's problem.
-async fn sweep_stale_test_databases(base: &str) {
-    static SWEPT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-    if SWEPT.set(()).is_err() {
-        return;
-    }
-    let Ok(admin_pool) = camelmailer_db::connect(base, 1).await else {
-        return;
-    };
-    let cutoff = now_secs().saturating_sub(STALE_TEST_DATABASE_SECS);
-    let names: Vec<String> = sqlx::query(
-        "SELECT datname FROM pg_database
-         WHERE datname LIKE 'cm\\_test\\_%' AND NOT datistemplate",
-    )
-    .fetch_all(&admin_pool)
-    .await
-    .map(|rows| rows.iter().map(|row| row.get("datname")).collect())
-    .unwrap_or_default();
-
-    let mut dropped = 0;
-    for name in names {
-        let stamp = name
-            .strip_prefix("cm_test_")
-            .and_then(|rest| rest.split('_').next())
-            .and_then(|stamp| stamp.parse::<u64>().ok());
-        // None = pre-dates the stamped naming, so definitionally old.
-        if stamp.is_some_and(|created| created > cutoff) {
-            continue;
-        }
-        if sqlx::query(&format!("DROP DATABASE IF EXISTS \"{name}\""))
-            .execute(&admin_pool)
-            .await
-            .is_ok()
-        {
-            dropped += 1;
-        }
-    }
-    if dropped > 0 {
-        eprintln!("swept {dropped} stale cm_test_* database(s)");
-    }
-    admin_pool.close().await;
-}
-
-/// Create a unique throwaway database and run migrations on it.
-async fn test_pool_with_connections(base: &str, max_connections: u32) -> PgPool {
-    sweep_stale_test_databases(base).await;
-    let name: String = {
-        let mut rng = rand::rng();
-        (0..12)
-            .map(|_| char::from(b'a' + rng.random_range(0..26)))
-            .collect()
-    };
-    // The creation time is part of the name so the sweep above can judge age
-    // without catalog privileges.
-    let db_name = format!("cm_test_{}_{name}", now_secs());
-
-    let admin_pool = camelmailer_db::connect(base, 1).await.unwrap();
-    sqlx::query(&format!("CREATE DATABASE {db_name}"))
-        .execute(&admin_pool)
-        .await
-        .unwrap();
-    admin_pool.close().await;
-
-    let db_url = {
-        let position = base.rfind('/').unwrap();
-        format!("{}/{}", &base[..position], db_name)
-    };
-    let pool = camelmailer_db::connect(&db_url, max_connections)
-        .await
-        .unwrap();
-    camelmailer_db::migrate(&pool).await.unwrap();
-    pool
-}
-
-async fn test_pool(base: &str) -> PgPool {
+async fn test_pool(base: &str) -> (TestDatabase, PgPool) {
     test_pool_with_connections(base, 2).await
 }
 
@@ -275,7 +185,7 @@ fn idempotency_request(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idempotent_send_replays_atomically_in_postgres() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let messages = || {
         vec![
@@ -342,7 +252,7 @@ async fn idempotent_send_replays_atomically_in_postgres() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_postgres_sends_with_one_key_create_one_recipient_set() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let request = idempotency_request(
         "concurrent/send-1",
@@ -400,7 +310,7 @@ async fn concurrent_postgres_sends_with_one_key_create_one_recipient_set() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn changed_payload_conflicts_and_expired_key_can_be_reused() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
     let plan = || {
         vec![SendPlanItem::Messages(vec![QueuedMessage {
@@ -459,7 +369,7 @@ async fn changed_payload_conflicts_and_expired_key_can_be_reused() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rls_scopes_reads_to_the_tenant_context() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
     let other_server = f
         .store
@@ -507,7 +417,7 @@ async fn rls_scopes_reads_to_the_tenant_context() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rls_hides_all_rows_without_a_tenant_context() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let sink = PgMessageSink::new(f.store.clone());
     sink.insert_message(&message_for(f.server.id, "a@tenant-a.example"))
@@ -527,7 +437,7 @@ async fn rls_hides_all_rows_without_a_tenant_context() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rls_rejects_writes_for_a_foreign_tenant() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let other_server = f
         .store
@@ -565,7 +475,7 @@ async fn rls_rejects_writes_for_a_foreign_tenant() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rls_confines_bulk_updates_and_deletes_to_the_tenant() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let other_server = f
         .store
@@ -632,7 +542,7 @@ async fn rls_confines_bulk_updates_and_deletes_to_the_tenant() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn store_finds_smtp_credentials_servers_and_routes() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
 
     let credential = f
@@ -684,7 +594,7 @@ async fn store_finds_smtp_credentials_servers_and_routes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn store_matches_ip_credentials_by_longest_prefix() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
 
     let wide = f
@@ -717,7 +627,7 @@ async fn store_matches_ip_credentials_by_longest_prefix() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn store_authenticates_from_domains_only_when_verified() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
 
     let verified = f
@@ -770,7 +680,7 @@ async fn store_authenticates_from_domains_only_when_verified() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn domains_store_dkim_keys_and_stable_verification_tokens() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
 
     let with_key = f
@@ -830,7 +740,7 @@ async fn domains_store_dkim_keys_and_stable_verification_tokens() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admin_store_crud_and_conflicts() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
 
     // duplicate permalink → Conflict
@@ -891,7 +801,7 @@ async fn admin_store_crud_and_conflicts() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admin_api_keys_validate_and_record_use() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
 
     f.store
@@ -926,7 +836,7 @@ async fn a_full_smtp_session_stores_the_message_in_postgres() {
     use std::sync::Arc;
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
 
     f.store
@@ -988,7 +898,7 @@ async fn suppressions_are_tenant_isolated_by_rls() {
     use camelmailer_core::NewSuppression;
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let other_server = f
         .store
@@ -1069,7 +979,7 @@ async fn stream_scoped_suppressions_and_unsubscribe_tokens() {
     use camelmailer_core::{NewStream, ServerStore};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
 
     let stream = ServerStore::create_stream(
@@ -1182,7 +1092,7 @@ async fn record_complaint_by_token_suppresses_and_opts_out() {
     use camelmailer_core::{NewStream, ServerStore};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
 
     let stream = ServerStore::create_stream(
@@ -1271,7 +1181,7 @@ async fn subscriptions_gate_broadcast_and_are_tenant_isolated() {
     use camelmailer_core::{NewStream, ServerStore};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
 
     let stream = ServerStore::create_stream(
@@ -1409,7 +1319,7 @@ async fn subscriptions_gate_broadcast_and_are_tenant_isolated() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn messages_index_subject_and_message_id_at_insert() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
     let sink = PgMessageSink::new(f.store.clone());
 
@@ -1432,7 +1342,7 @@ async fn messages_index_subject_and_message_id_at_insert() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deliveries_update_message_status_and_are_listed() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
     let sink = PgMessageSink::new(f.store.clone());
     let id = sink
@@ -1477,7 +1387,7 @@ async fn deliveries_update_message_status_and_are_listed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spam_results_are_stored() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
     let sink = PgMessageSink::new(f.store.clone());
     let id = sink
@@ -1495,7 +1405,7 @@ async fn spam_results_are_stored() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clicks_and_opens_are_recorded_per_message() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
     let sink = PgMessageSink::new(f.store.clone());
     let id = sink
@@ -1531,7 +1441,7 @@ async fn import_message_writes_a_completed_record_and_never_enqueues() {
     };
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let sink = PgMessageSink::new(f.store.clone());
 
@@ -1611,7 +1521,7 @@ async fn import_message_rejects_an_invalid_delivery_status() {
     use camelmailer_core::{ImportDelivery, ImportMessage, MessageScope, ServerStore};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let sink = PgMessageSink::new(f.store.clone());
 
@@ -1654,7 +1564,7 @@ async fn campaign_stats_aggregate_over_attributed_messages() {
     use camelmailer_core::{NewCampaign, NewStream, NewSuppression, ServerStore};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
     let sink = PgMessageSink::new(f.store.clone());
 
@@ -1799,7 +1709,7 @@ async fn campaign_planning_lifecycle_and_scheduler_claim() {
     use camelmailer_core::{CampaignUpdate, NewCampaign, NewStream, ServerStore};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
 
     let stream = ServerStore::create_stream(
@@ -1926,7 +1836,7 @@ async fn campaign_planning_lifecycle_and_scheduler_claim() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn activity_tables_are_rls_protected() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let sink = PgMessageSink::new(f.store.clone());
     let id = sink
@@ -1982,7 +1892,7 @@ async fn server_for_api_token_resolves_and_records_use() {
     use camelmailer_core::{CredentialType, NewCredential};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
 
     let token = "server-api-token-abc123";
@@ -2037,7 +1947,7 @@ async fn server_store_reads_are_filtered_and_tenant_scoped() {
     use camelmailer_core::{MessageFilter, ServerStore};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
     let other = f
         .store
@@ -2175,7 +2085,7 @@ async fn server_store_stats_and_bounces_are_tenant_scoped() {
     use camelmailer_core::{MessageFilter, ServerStore, StatsFilter};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
     let other = f
         .store
@@ -2297,7 +2207,7 @@ async fn message_streams_default_crud_and_scoping() {
     use camelmailer_core::{MessageFilter, NewStream, ServerStore};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
     let other = f
         .store
@@ -2402,7 +2312,7 @@ async fn ip_pool_address_family_and_pool_source_round_trip() {
     use camelmailer_core::{IpPool, NewIpAddress, ServerStore};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
 
     // Without a pool the lookup without an address finds none.
@@ -2502,7 +2412,7 @@ async fn source_address_checks_are_replaced_and_pruned() {
     use chrono::SubsecRound;
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
 
     let now = chrono::Utc::now().trunc_subsecs(6);
@@ -2580,7 +2490,7 @@ async fn stream_ip_pool_round_trips_and_resolves_source_ip() {
     use camelmailer_core::{NewIpAddress, NewStream, ServerStore};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
 
     // Server's own pool (today's behaviour): lowest priority number wins.
@@ -2707,7 +2617,7 @@ async fn inbound_bypass_retry_requeue_and_scope() {
     use camelmailer_core::{MessageFilter, ServerStore};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let other = f
         .store
@@ -2802,7 +2712,7 @@ async fn inbound_bypass_retry_requeue_and_scope() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dequeue_reclaims_stale_locks_but_not_fresh_ones() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     // A one-day stale window: a lock older than a day is abandoned.
     let queue = camelmailer_db::PgQueue::with_stale_lock_days(pool.clone(), 1);
@@ -2850,7 +2760,7 @@ async fn dequeue_reclaims_stale_locks_but_not_fresh_ones() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lease_in_seconds_reclaims_a_dead_workers_row_after_the_lease() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let queue = camelmailer_db::PgQueue::with_stale_lock_seconds(pool.clone(), 300);
 
@@ -2885,7 +2795,7 @@ async fn a_lease_in_seconds_reclaims_a_dead_workers_row_after_the_lease() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lease_below_ninety_seconds_is_raised_to_ninety() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     // A lease of 1 s would take rows from workers whose heartbeat is late.
     let queue = camelmailer_db::PgQueue::with_stale_lock_seconds(pool.clone(), 1);
@@ -2904,7 +2814,7 @@ async fn a_lease_below_ninety_seconds_is_raised_to_ninety() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_heartbeat_keeps_a_live_workers_rows_and_only_its_own() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let queue = camelmailer_db::PgQueue::with_stale_lock_seconds(pool.clone(), 300);
 
@@ -2945,7 +2855,7 @@ async fn a_heartbeat_keeps_a_live_workers_rows_and_only_its_own() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn releasing_hands_rows_back_without_an_attempt() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let queue = camelmailer_db::PgQueue::with_stale_lock_seconds(pool.clone(), 300);
 
@@ -2995,7 +2905,7 @@ async fn releasing_hands_rows_back_without_an_attempt() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn webhook_and_lifecycle_queues_have_the_same_lease_heartbeat_and_release() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
 
     let webhook = f
@@ -3074,7 +2984,7 @@ async fn webhook_and_lifecycle_queues_have_the_same_lease_heartbeat_and_release(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_row_that_panicked_comes_back_with_an_attempt_and_no_sooner_than_the_lease() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let queue = camelmailer_db::PgQueue::with_stale_lock_seconds(pool.clone(), 600);
 
@@ -3165,7 +3075,7 @@ async fn templates_crud_and_scoping() {
     use camelmailer_core::{NewTemplate, ServerStore};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
     let other = f
         .store
@@ -3244,7 +3154,8 @@ async fn templates_crud_and_scoping() {
 async fn pg_auth_account_state_round_trips() {
     use camelmailer_core::{AuthStore, NewUser};
     let base = require_db!();
-    let f = fixtures(test_pool(&base).await).await;
+    let (_db, pool) = test_pool(&base).await;
+    let f = fixtures(pool).await;
     let user = f
         .store
         .create_user(NewUser {
@@ -3323,7 +3234,8 @@ async fn pg_auth_account_state_round_trips() {
 #[tokio::test(flavor = "multi_thread")]
 async fn pg_organization_require_two_factor_round_trips() {
     let base = require_db!();
-    let f = fixtures(test_pool(&base).await).await;
+    let (_db, pool) = test_pool(&base).await;
+    let f = fixtures(pool).await;
 
     // defaults to off (same as MemoryStore)
     assert!(!f.organization.require_two_factor);
@@ -3400,7 +3312,8 @@ async fn pg_organization_require_two_factor_round_trips() {
 async fn pg_user_has_two_factor_covers_totp_and_passkeys() {
     use camelmailer_core::{AuthStore, NewUser, NewWebAuthnCredential};
     let base = require_db!();
-    let f = fixtures(test_pool(&base).await).await;
+    let (_db, pool) = test_pool(&base).await;
+    let f = fixtures(pool).await;
     let user = f
         .store
         .create_user(NewUser {
@@ -3456,7 +3369,8 @@ async fn pg_user_has_two_factor_covers_totp_and_passkeys() {
 async fn pg_saml_requests_and_assertion_replay_cache() {
     use camelmailer_core::AuthStore;
     let base = require_db!();
-    let f = fixtures(test_pool(&base).await).await;
+    let (_db, pool) = test_pool(&base).await;
+    let f = fixtures(pool).await;
     let now = chrono::Utc::now();
 
     // request ids are single use and expire
@@ -3502,7 +3416,8 @@ async fn pg_saml_requests_and_assertion_replay_cache() {
 async fn pg_auth_sessions_lifecycle() {
     use camelmailer_core::{AuthStore, NewAuthSession, NewUser};
     let base = require_db!();
-    let f = fixtures(test_pool(&base).await).await;
+    let (_db, pool) = test_pool(&base).await;
+    let f = fixtures(pool).await;
     let user = f
         .store
         .create_user(NewUser {
@@ -3564,7 +3479,8 @@ async fn pg_auth_sessions_lifecycle() {
 async fn pg_auth_memberships_and_invitations() {
     use camelmailer_core::{AuthStore, NewInvitation, NewUser, Role, StoreError};
     let base = require_db!();
-    let f = fixtures(test_pool(&base).await).await;
+    let (_db, pool) = test_pool(&base).await;
+    let f = fixtures(pool).await;
     let user = f
         .store
         .create_user(NewUser {
@@ -3677,7 +3593,8 @@ async fn pg_auth_memberships_and_invitations() {
 async fn pg_auth_resets_oidc_and_audit() {
     use camelmailer_core::{AuthStore, NewAuthEvent, NewUser};
     let base = require_db!();
-    let f = fixtures(test_pool(&base).await).await;
+    let (_db, pool) = test_pool(&base).await;
+    let f = fixtures(pool).await;
     let user = f
         .store
         .create_user(NewUser {
@@ -3851,7 +3768,7 @@ async fn pg_auth_resets_oidc_and_audit() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn webhook_events_and_headers_roundtrip() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
 
     let mut headers = std::collections::BTreeMap::new();
@@ -3920,7 +3837,7 @@ async fn webhook_events_and_headers_roundtrip() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn sender_addresses_create_confirm_and_authorize() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
 
     let address = f
@@ -4024,7 +3941,7 @@ async fn sender_addresses_create_confirm_and_authorize() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn billing_customer_id_roundtrip() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
 
     // Absent by default (nullable column).
@@ -4082,7 +3999,8 @@ async fn billing_customer_id_roundtrip() {
 async fn pg_webauthn_credentials_and_states() {
     use camelmailer_core::{AuthStore, NewUser, NewWebAuthnCredential, StoreError};
     let base = require_db!();
-    let f = fixtures(test_pool(&base).await).await;
+    let (_db, pool) = test_pool(&base).await;
+    let f = fixtures(pool).await;
     let user = f
         .store
         .create_user(NewUser {
@@ -4287,7 +4205,7 @@ async fn dmarc_reports_are_tenant_isolated_by_rls() {
     use camelmailer_core::ServerStore;
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let other_server = f
         .store
@@ -4376,7 +4294,7 @@ async fn dmarc_tables_hide_all_rows_without_a_tenant_context() {
     use camelmailer_core::ServerStore;
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     f.store
         .store_dmarc_report(dmarc_report_for(f.server.id, "tenant-a.example", "a-1"))
@@ -4398,7 +4316,7 @@ async fn dmarc_tables_hide_all_rows_without_a_tenant_context() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dmarc_tables_reject_writes_for_a_foreign_tenant() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let other_server = f
         .store
@@ -4471,7 +4389,7 @@ async fn dmarc_tables_reject_writes_for_a_foreign_tenant() {
 async fn message_shares_round_trip_by_token_hash() {
     use camelmailer_core::ServerStore;
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
 
     let sent = f
@@ -4542,7 +4460,7 @@ async fn message_shares_round_trip_by_token_hash() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn record_credential_use_stamps_last_used_at_for_smtp_auth() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
     let credential = f
         .store
@@ -4565,7 +4483,7 @@ async fn bounce_categories_are_persisted_and_surfaced() {
     use camelmailer_core::{MessageFilter, ServerStore, StatsFilter};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
     let sink = PgMessageSink::new(f.store.clone());
     let outgoing = |rcpt: &str| {
@@ -4706,7 +4624,7 @@ async fn tags_and_tag_scoped_stats_are_tenant_isolated_by_rls() {
     use camelmailer_core::{ServerStore, StatsFilter};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let other = f
         .store
@@ -4803,7 +4721,7 @@ async fn api_request_log_roundtrip_scoping_and_retention() {
     use camelmailer_core::{ApiRequestFilter, NewApiRequest, ServerStore};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let other = f
         .store
@@ -4907,7 +4825,8 @@ async fn api_request_log_roundtrip_scoping_and_retention() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn org_sso_routes_verified_domains_and_manages_connections() {
     let base = require_db!();
-    let f = fixtures(test_pool(&base).await).await;
+    let (_db, pool) = test_pool(&base).await;
+    let f = fixtures(pool).await;
     let store = &f.store;
     let org_a = f.organization.id;
     let org_b = store
@@ -5056,7 +4975,8 @@ async fn org_sso_routes_verified_domains_and_manages_connections() {
 async fn layouts_round_trip_and_unhook_templates_on_delete() {
     use camelmailer_core::{NewLayout, NewTemplate, ServerStore};
     let base = require_db!();
-    let f = fixtures(test_pool(&base).await).await;
+    let (_db, pool) = test_pool(&base).await;
+    let f = fixtures(pool).await;
     let store = &f.store;
 
     let layout = store
@@ -5121,7 +5041,7 @@ async fn layouts_round_trip_and_unhook_templates_on_delete() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn overlong_user_agent_stores_without_erroring() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
     let sink = PgMessageSink::new(f.store.clone());
     let (message_id, _) = sink
@@ -5154,7 +5074,7 @@ async fn overlong_user_agent_stores_without_erroring() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deleting_a_domain_nulls_referencing_routes() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
     let domain = f
         .store
@@ -5227,7 +5147,7 @@ fn import_for(server_id: camelmailer_core::Id, at: chrono::DateTime<chrono::Utc>
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn prune_messages_removes_expired_with_dependents_and_keeps_recent() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let now = chrono::Utc::now();
 
@@ -5333,7 +5253,7 @@ async fn prune_messages_removes_expired_with_dependents_and_keeps_recent() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn pruning_an_original_clears_the_link_without_recounting_its_dsn() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
     let now = chrono::Utc::now();
     let original_id = ServerStore::import_message(
@@ -5405,7 +5325,7 @@ async fn pruning_an_original_clears_the_link_without_recounting_its_dsn() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn concurrent_bounce_correlation_writes_each_delivery_once() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
     let sink = PgMessageSink::new(f.store.clone());
 
@@ -5482,7 +5402,7 @@ async fn concurrent_bounce_correlation_writes_each_delivery_once() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn bounce_correlation_and_multi_webhook_fanout_commit_atomically() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let sink = PgMessageSink::new(f.store.clone());
 
@@ -5646,7 +5566,7 @@ async fn bounce_correlation_and_multi_webhook_fanout_commit_atomically() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn webhook_delete_during_soft_failure_fanout_preserves_retry_schedule() {
     let base = require_db!();
-    let pool = test_pool_with_connections(&base, 4).await;
+    let (_db, pool) = test_pool_with_connections(&base, 4).await;
     let f = fixtures(pool.clone()).await;
     let sink = PgMessageSink::new(f.store.clone());
     let webhook = f
@@ -5751,7 +5671,7 @@ async fn webhook_delete_during_soft_failure_fanout_preserves_retry_schedule() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn late_outbound_results_cannot_overwrite_a_correlated_bounce() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let sink = PgMessageSink::new(f.store.clone());
 
@@ -5912,7 +5832,7 @@ async fn late_outbound_results_cannot_overwrite_a_correlated_bounce() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn admin_api_keys_carry_their_scope_and_resolve_on_auth() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
 
     f.store
@@ -5951,7 +5871,7 @@ async fn admin_api_keys_carry_their_scope_and_resolve_on_auth() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn find_servers_by_permalink_joins_the_organization() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
 
     let matches = f
@@ -5998,7 +5918,7 @@ async fn find_servers_by_permalink_joins_the_organization() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn track_domains_crud_and_effective_domain() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
 
     // none yet: no effective track domain (callers fall back to config)
@@ -6081,7 +6001,7 @@ async fn track_domains_crud_and_effective_domain() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn outgoing_messages_are_counted_and_incoming_ones_are_not() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let sink = PgMessageSink::new(f.store.clone());
 
@@ -6103,7 +6023,7 @@ async fn outgoing_messages_are_counted_and_incoming_ones_are_not() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn send_usage_is_scoped_to_its_own_server() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let other = f
         .store
@@ -6131,7 +6051,7 @@ async fn a_pruned_message_does_not_return_its_quota() {
     // over `messages`: retention deletes the rows, and counting them would
     // hand a server its quota back before the window rolled forward.
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let sink = PgMessageSink::new(f.store.clone());
     let now = chrono::Utc::now();
@@ -6166,7 +6086,7 @@ async fn a_pruned_message_does_not_return_its_quota() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn usage_counts_the_trailing_thirty_days_only() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let sink = PgMessageSink::new(f.store.clone());
 
@@ -6188,7 +6108,7 @@ async fn usage_counts_the_trailing_thirty_days_only() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn housekeeping_prunes_buckets_that_left_every_window() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let sink = PgMessageSink::new(f.store.clone());
 
@@ -6217,7 +6137,7 @@ async fn housekeeping_prunes_buckets_that_left_every_window() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_send_limit_round_trips_through_the_server_row() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
 
     assert_eq!(f.server.send_limit, None);
@@ -6254,7 +6174,7 @@ async fn a_send_limit_round_trips_through_the_server_row() {
 async fn smtp_idempotency_replays_before_quota_rejection_in_postgres() {
     use camelmailer_core::{MessageSink, QueueMessagesOutcome, SendAllowance};
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
     let sink = PgMessageSink::new(f.store.clone());
     let messages = || {
@@ -6322,7 +6242,7 @@ async fn smtp_idempotency_replays_before_quota_rejection_in_postgres() {
 async fn idempotency_rows_are_tenant_isolated_and_pruned_across_servers() {
     use camelmailer_core::IdempotencyLookup;
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let other = f
         .store
@@ -6396,7 +6316,7 @@ async fn idempotency_rows_are_tenant_isolated_and_pruned_across_servers() {
 async fn idempotency_storage_failure_rolls_back_every_send_artifact() {
     use camelmailer_core::{IdempotencyLookup, PendingUnsubscribeToken, SendPlanMessage};
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let request = idempotency_request(
         "atomic/send",
@@ -6492,7 +6412,7 @@ async fn idempotency_storage_failure_rolls_back_every_send_artifact() {
 async fn a_session_round_trips_its_oidc_logout_context() {
     use camelmailer_core::{AuthStore, NewAuthSession, NewUser};
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let user = f
         .store
@@ -6535,7 +6455,7 @@ async fn a_session_round_trips_its_oidc_logout_context() {
 async fn a_session_without_oidc_reads_back_as_local_only() {
     use camelmailer_core::{AuthStore, NewAuthSession, NewUser};
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let user = f
         .store
@@ -6593,7 +6513,7 @@ async fn a_session_without_oidc_reads_back_as_local_only() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn message_volume_counts_three_nested_windows_per_tenant() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool).await;
     let now = chrono::Utc::now();
     let other = f
@@ -6707,7 +6627,7 @@ fn outgoing_for(server_id: camelmailer_core::Id, rcpt_to: &str) -> QueuedMessage
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recorded_opens_and_clicks_queue_postal_engagement_webhooks() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let sink = PgMessageSink::new(f.store.clone());
 
@@ -6822,7 +6742,7 @@ async fn feedback_complaints_resolve_without_an_unsubscribe_token() {
     use camelmailer_db::{FeedbackComplaint, FeedbackComplaintOutcome};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let sink = PgMessageSink::new(f.store.clone());
     f.store
@@ -6957,7 +6877,7 @@ async fn feedback_complaints_with_an_unsubscribe_token_suppress_and_fire() {
     use camelmailer_db::{FeedbackComplaint, FeedbackComplaintOutcome};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let sink = PgMessageSink::new(f.store.clone());
     f.store
@@ -7028,7 +6948,7 @@ async fn feedback_complaints_with_an_unsubscribe_token_suppress_and_fire() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn organization_policy_round_trips_and_defaults_to_unlimited() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let policy = f
         .store
@@ -7076,7 +6996,7 @@ async fn organization_policy_round_trips_and_defaults_to_unlimited() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn outgoing_mail_counts_per_organization_and_month_across_servers() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let other = f
         .store
@@ -7127,7 +7047,7 @@ async fn outgoing_mail_counts_per_organization_and_month_across_servers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn usage_thresholds_queue_one_lifecycle_event_each_per_month() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     f.store
         .set_organization_policy(
@@ -7185,7 +7105,7 @@ async fn usage_thresholds_queue_one_lifecycle_event_each_per_month() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_lifecycle_queue_dequeues_retries_and_completes() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let event = camelmailer_core::LifecycleEvent::new(
         camelmailer_core::lifecycle::ORGANIZATION_CREATED,
@@ -7238,7 +7158,7 @@ async fn second_server(f: &PgFixtures, permalink: &str) -> camelmailer_core::Ser
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dequeue_takes_turns_between_servers() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let quiet = second_server(&f, "quiet").await;
     let queue = camelmailer_db::PgQueue::new(pool.clone());
@@ -7272,7 +7192,7 @@ async fn dequeue_takes_turns_between_servers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dequeue_delivers_transactional_mail_before_bulk_within_a_server() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let queue = camelmailer_db::PgQueue::new(pool.clone());
 
@@ -7302,7 +7222,7 @@ async fn a_filtered_worker_serves_only_its_part_of_the_queue() {
     use camelmailer_db::{QueueFilter, QueueKind};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let other = second_server(&f, "other").await;
     let all = camelmailer_db::PgQueue::new(pool.clone());
@@ -7361,7 +7281,7 @@ async fn a_filtered_worker_serves_only_its_part_of_the_queue() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_dequeues_never_hand_out_a_row_twice() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let other = second_server(&f, "other").await;
     let queue = camelmailer_db::PgQueue::new(pool.clone());
@@ -7400,7 +7320,7 @@ async fn broadcast_and_campaign_mail_is_queued_as_bulk() {
     use camelmailer_core::{NewStream, ServerStore};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let broadcast = ServerStore::create_stream(
         &f.store,
@@ -7452,7 +7372,7 @@ async fn broadcast_and_campaign_mail_is_queued_as_bulk() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn worker_scope_permalinks_resolve_or_fail_loudly() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
 
     let ids = camelmailer_db::resolve_server_permalinks(
@@ -7511,7 +7431,7 @@ async fn queue_row(pool: &PgPool, message_id: i64) -> Option<(i32, bool, bool)> 
 async fn an_outgoing_message_is_sent_again_on_request() {
     use camelmailer_core::NewStream;
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let sink = PgMessageSink::new(f.store.clone());
     let broadcast = ServerStore::create_stream(
@@ -7672,12 +7592,254 @@ async fn an_outgoing_message_is_sent_again_on_request() {
     );
 }
 
+/// Whether a message's queue row is a manual release. `None` when the
+/// message is not queued.
+async fn queue_row_manual(pool: &PgPool, message_id: i64) -> Option<bool> {
+    sqlx::query_scalar("SELECT manual FROM queued_messages WHERE message_id = $1")
+        .bind(message_id)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_held_message_is_released_as_a_manual_queue_row() {
+    let base = require_db!();
+    let (_db, pool) = test_pool(&base).await;
+    let f = fixtures(pool.clone()).await;
+    let sink = PgMessageSink::new(f.store.clone());
+    let mut outgoing = message_for(f.server.id, "rainer@dest.example");
+    outgoing.scope = MessageScope::Outgoing;
+    let id = sink.insert_message(&outgoing).await.unwrap();
+    // queued by the pipeline: not manual
+    assert_eq!(queue_row_manual(&pool, id).await, Some(false));
+
+    // A hold completes the queue row.
+    sqlx::query("DELETE FROM queued_messages WHERE message_id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    set_message(&pool, f.server.id, id, "status = 'Held', held = TRUE").await;
+
+    let other = f
+        .store
+        .create_server(NewServer {
+            organization_id: f.organization.id,
+            name: "Other".into(),
+            permalink: "other-release".into(),
+            mode: ServerMode::Live,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        f.store.release_held_message(other.id, id).await.unwrap(),
+        OutboundRelease::NotFound
+    );
+    assert_eq!(queue_row(&pool, id).await, None);
+
+    let OutboundRelease::Released(record) =
+        f.store.release_held_message(f.server.id, id).await.unwrap()
+    else {
+        panic!("a held message must be released");
+    };
+    assert_eq!(record.status, "Pending");
+    assert!(!record.held);
+    assert_eq!(queue_row(&pool, id).await, Some((0, true, false)));
+    assert_eq!(queue_row_manual(&pool, id).await, Some(true));
+
+    // Released, it is no longer held.
+    assert_eq!(
+        f.store.release_held_message(f.server.id, id).await.unwrap(),
+        OutboundRelease::NotHeld {
+            status: "Pending".into()
+        }
+    );
+
+    // Content removed by retention: nothing to send, nothing queued.
+    sqlx::query("DELETE FROM queued_messages WHERE message_id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    set_message(
+        &pool,
+        f.server.id,
+        id,
+        "status = 'Held', raw_message = ''::bytea, content_purged_at = now()",
+    )
+    .await;
+    assert_eq!(
+        f.store.release_held_message(f.server.id, id).await.unwrap(),
+        OutboundRelease::ContentPurged
+    );
+    assert_eq!(queue_row(&pool, id).await, None);
+
+    // An incoming message is released through the inbound endpoints.
+    let incoming = sink
+        .insert_message(&message_for(f.server.id, "support@tenant-a.example"))
+        .await
+        .unwrap();
+    set_message(&pool, f.server.id, incoming, "status = 'Held'").await;
+    assert_eq!(
+        f.store
+            .release_held_message(f.server.id, incoming)
+            .await
+            .unwrap(),
+        OutboundRelease::Incoming
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_held_message_removes_what_retention_would() {
+    let base = require_db!();
+    let (_db, pool) = test_pool(&base).await;
+    let f = fixtures(pool.clone()).await;
+    let sink = PgMessageSink::new(f.store.clone());
+    let mut outgoing = message_for(f.server.id, "rainer@dest.example");
+    outgoing.scope = MessageScope::Outgoing;
+    let held = sink.insert_message(&outgoing).await.unwrap();
+    let sent = sink.insert_message(&outgoing).await.unwrap();
+    sink.record_delivery(
+        f.server.id,
+        held,
+        "Held",
+        "recipient is on the suppression list",
+        "",
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    set_message(&pool, f.server.id, sent, "status = 'Sent'").await;
+    // a bounce that points at the held message keeps its row
+    let bounce = sink
+        .insert_message(&message_for(f.server.id, "rp@tenant-a.example"))
+        .await
+        .unwrap();
+    set_message(
+        &pool,
+        f.server.id,
+        bounce,
+        &format!("bounce_for_id = {held}"),
+    )
+    .await;
+    assert!(queue_row(&pool, held).await.is_some());
+
+    let other = f
+        .store
+        .create_server(NewServer {
+            organization_id: f.organization.id,
+            name: "Other".into(),
+            permalink: "other-delete".into(),
+            mode: ServerMode::Live,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        f.store.delete_held_message(other.id, held).await.unwrap(),
+        HeldDeletion::NotFound
+    );
+    assert_eq!(
+        f.store
+            .delete_held_message(f.server.id, sent)
+            .await
+            .unwrap(),
+        HeldDeletion::NotHeld {
+            status: "Sent".into()
+        }
+    );
+    assert_eq!(
+        f.store
+            .delete_held_message(f.server.id, bounce)
+            .await
+            .unwrap(),
+        HeldDeletion::Incoming
+    );
+
+    assert_eq!(
+        f.store
+            .delete_held_message(f.server.id, held)
+            .await
+            .unwrap(),
+        HeldDeletion::Deleted
+    );
+    assert!(ServerStore::message(&f.store, f.server.id, held)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(ServerStore::deliveries(&f.store, f.server.id, held)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(queue_row(&pool, held).await, None);
+    let bounce_record = ServerStore::message(&f.store, f.server.id, bounce)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bounce_record.bounce_for_id, None);
+    assert!(ServerStore::message(&f.store, f.server.id, sent)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn outgoing_ids_by_status_page_by_id_inside_the_tenant() {
+    let base = require_db!();
+    let (_db, pool) = test_pool(&base).await;
+    let f = fixtures(pool.clone()).await;
+    let sink = PgMessageSink::new(f.store.clone());
+    let mut outgoing = message_for(f.server.id, "rainer@dest.example");
+    outgoing.scope = MessageScope::Outgoing;
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let id = sink.insert_message(&outgoing).await.unwrap();
+        set_message(&pool, f.server.id, id, "status = 'Held'").await;
+        held.push(id);
+    }
+    let soft = sink.insert_message(&outgoing).await.unwrap();
+    set_message(&pool, f.server.id, soft, "status = 'SoftFail'").await;
+    let incoming = sink
+        .insert_message(&message_for(f.server.id, "support@tenant-a.example"))
+        .await
+        .unwrap();
+    set_message(&pool, f.server.id, incoming, "status = 'Held'").await;
+
+    let first = f
+        .store
+        .outgoing_message_ids(f.server.id, "Held", 0, 2)
+        .await
+        .unwrap();
+    assert_eq!(first, held[..2]);
+    let rest = f
+        .store
+        .outgoing_message_ids(f.server.id, "Held", first[1], 2)
+        .await
+        .unwrap();
+    assert_eq!(rest, held[2..]);
+    assert_eq!(
+        f.store
+            .outgoing_message_ids(f.server.id, "SoftFail", 0, 10)
+            .await
+            .unwrap(),
+        vec![soft]
+    );
+    // RLS keeps another server's view empty
+    assert!(f
+        .store
+        .outgoing_message_ids(f.server.id + 1000, "Held", 0, 10)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
 /// Issue #81: `complete`, `retry` and `defer` change a queue row only while
 /// the calling worker still holds it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn queue_changes_need_the_worker_that_holds_the_row() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let sink = PgMessageSink::new(f.store.clone());
     let mut message = message_for(f.server.id, "user@dest.example");
@@ -7710,7 +7872,7 @@ async fn queue_changes_need_the_worker_that_holds_the_row() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn record_outbound_delivery_needs_the_worker_that_holds_the_row() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let sink = PgMessageSink::new(f.store.clone());
     let mut message = message_for(f.server.id, "user@dest.example");
@@ -7807,7 +7969,7 @@ async fn record_outbound_delivery_needs_the_worker_that_holds_the_row() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn webhook_queue_changes_need_the_worker_that_holds_the_row() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let sink = PgMessageSink::new(f.store.clone());
     f.store
@@ -7855,7 +8017,7 @@ async fn webhook_queue_changes_need_the_worker_that_holds_the_row() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cluster_nodes_register_stop_prune_and_count_leases() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let node = camelmailer_core::NodeRegistration {
         instance_id: "worker-abc".into(),
@@ -7899,11 +8061,31 @@ async fn cluster_nodes_register_stop_prune_and_count_leases() {
     assert_eq!(leases[0].webhook_requests, 0);
     assert!(leases[0].oldest_lock_at.is_some());
 
+    // Stopped entries go after `stopped_hours`, the others after
+    // `unseen_days` without a heartbeat.
+    let mut stopped = node.clone();
+    stopped.instance_id = "worker-old".into();
+    f.store.register_node(&stopped).await.unwrap();
+    f.store
+        .mark_node_stopped("worker-old", "worker")
+        .await
+        .unwrap();
+    assert_eq!(f.store.prune_cluster_nodes(7, 24).await.unwrap(), 0);
+    sqlx::query(
+        "UPDATE cluster_nodes SET stopped_at = now() - interval '25 hours'
+         WHERE instance_id = 'worker-old'",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(f.store.prune_cluster_nodes(7, 24).await.unwrap(), 1);
+    assert_eq!(f.store.list_cluster_nodes().await.unwrap().len(), 1);
+
     sqlx::query("UPDATE cluster_nodes SET last_seen_at = now() - interval '8 days'")
         .execute(&pool)
         .await
         .unwrap();
-    assert_eq!(f.store.prune_cluster_nodes(7).await.unwrap(), 1);
+    assert_eq!(f.store.prune_cluster_nodes(7, 24).await.unwrap(), 1);
     assert!(f.store.list_cluster_nodes().await.unwrap().is_empty());
 }
 
@@ -7914,7 +8096,7 @@ async fn cluster_nodes_register_stop_prune_and_count_leases() {
 async fn delivery_counters_add_up_and_complaints_reach_the_sending_address() {
     use camelmailer_core::{DeliveryKind, DeliveryStatsStore, IpDeliveryRecord, ProviderGroup};
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let store = PgStore::new(pool.clone());
     let day = chrono::NaiveDate::from_ymd_opt(2026, 11, 14).unwrap();
     let record = |kind, message_id, policy_block| IpDeliveryRecord {
@@ -7992,7 +8174,7 @@ async fn warmup_reservations_settings_and_state_on_postgres() {
         WarmupStore,
     };
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let store = PgStore::new(pool.clone());
     let ip_pool = store.create_ip_pool("Main", true).await.unwrap();
     let address = store
@@ -8115,7 +8297,7 @@ async fn provider_feedback_snapshots_claims_and_signals() {
     use camelmailer_core::feedback::{provider, source, subject_kind};
     use camelmailer_core::{FeedbackStore, NewFeedbackSnapshot, Verdict};
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let store = &f.store;
     let snap = |src: &str, prov: &str, kind: &str, subject: &str, day: u32, verdict: Verdict| {
@@ -8293,7 +8475,7 @@ async fn placement_rounds_tests_and_signals() {
     use camelmailer_core::feedback::{placement_status, provider};
     use camelmailer_core::{FeedbackStore, NewPlacementTest, PlacementResult, Verdict};
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let store = &f.store;
     let round = store
@@ -8439,4 +8621,213 @@ async fn placement_rounds_tests_and_signals() {
     assert_eq!(history.len(), 2);
     let summary = store.latest_feedback_snapshots("placement").await.unwrap();
     assert_eq!(summary.len(), 1, "one row per provider and IP");
+}
+
+// ------------------------------------------- recipients aggregate
+
+/// Set a message's status and age inside the tenant's RLS context (the test
+/// role is not a superuser, so a bare UPDATE would see no rows).
+async fn set_status_and_age(
+    pool: &PgPool,
+    server_id: camelmailer_core::Id,
+    message_id: i64,
+    status: &str,
+    created_at: chrono::DateTime<chrono::Utc>,
+) {
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('camelmailer.server_id', $1, true)")
+        .bind(server_id.to_string())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let updated = sqlx::query("UPDATE messages SET status = $2, created_at = $3 WHERE id = $1")
+        .bind(message_id)
+        .bind(status)
+        .bind(created_at)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recipients_aggregate_matches_the_memory_store_and_is_tenant_scoped() {
+    use camelmailer_core::{RecipientFilter, RecipientSort};
+    use chrono::{Duration, DurationRound, Utc};
+
+    let base = require_db!();
+    let (_db, pool) = test_pool(&base).await;
+    let f = fixtures(pool.clone()).await;
+    let other = f
+        .store
+        .create_server(NewServer {
+            organization_id: f.organization.id,
+            name: "Other".into(),
+            permalink: "other".into(),
+            mode: ServerMode::Live,
+        })
+        .await
+        .unwrap();
+    let sink = PgMessageSink::new(f.store.clone());
+    // Postgres keeps microseconds; truncate so the read-back compares equal
+    let now = Utc::now().duration_trunc(Duration::seconds(1)).unwrap();
+
+    let outgoing = |server_id, rcpt: &str| {
+        let mut message = message_for(server_id, rcpt);
+        message.scope = MessageScope::Outgoing;
+        message
+    };
+    let a1 = f
+        .store
+        .store_outgoing(outgoing(f.server.id, "A@x.example"))
+        .await
+        .unwrap()
+        .id;
+    let a2 = f
+        .store
+        .store_outgoing(outgoing(f.server.id, "a@x.example"))
+        .await
+        .unwrap()
+        .id;
+    let b = f
+        .store
+        .store_outgoing(outgoing(f.server.id, "b@x.example"))
+        .await
+        .unwrap()
+        .id;
+    let old = f
+        .store
+        .store_outgoing(outgoing(f.server.id, "old@x.example"))
+        .await
+        .unwrap()
+        .id;
+    // an incoming message is not a recipient
+    f.store
+        .store_outgoing(message_for(f.server.id, "in@x.example"))
+        .await
+        .unwrap();
+    // the other tenant's mail to the same address never counts
+    let theirs = f
+        .store
+        .store_outgoing(outgoing(other.id, "a@x.example"))
+        .await
+        .unwrap()
+        .id;
+    set_status_and_age(&pool, f.server.id, a1, "Sent", now - Duration::hours(5)).await;
+    set_status_and_age(&pool, f.server.id, a2, "HardFail", now - Duration::hours(4)).await;
+    set_status_and_age(&pool, f.server.id, b, "Held", now - Duration::hours(1)).await;
+    set_status_and_age(&pool, f.server.id, old, "Sent", now - Duration::days(40)).await;
+    set_status_and_age(&pool, other.id, theirs, "Sent", now - Duration::hours(2)).await;
+    sink.record_load(f.server.id, a1, "1.2.3.4", "Mail")
+        .await
+        .unwrap();
+    let (link_id, _) = sink
+        .create_link(f.server.id, a2, "https://example.com")
+        .await
+        .unwrap();
+    sink.record_link_click(f.server.id, link_id, "1.2.3.4", "Mail")
+        .await
+        .unwrap();
+    sink.record_load(other.id, theirs, "1.2.3.4", "Mail")
+        .await
+        .unwrap();
+
+    let window = |days: i64| RecipientFilter {
+        from: now - Duration::days(days),
+        to: now,
+        query: None,
+        address: None,
+        status: None,
+        sort: RecipientSort::LastActivity,
+        offset: 0,
+        limit: 100,
+    };
+
+    let page = f.store.recipients(f.server.id, &window(30)).await.unwrap();
+    assert_eq!(page.total, 2);
+    assert_eq!(page.total_messages, 3);
+    assert_eq!(page.recipients[0].address, "b@x.example");
+    let a = &page.recipients[1];
+    assert_eq!(a.address, "a@x.example");
+    assert_eq!(
+        (a.messages, a.sent, a.hard_fail, a.opens, a.clicks),
+        (2, 1, 1, 1, 1)
+    );
+    assert_eq!(a.latest_status, "HardFail");
+    assert_eq!(a.latest_message_id, a2);
+    assert_eq!(a.first_message_at, now - Duration::hours(5));
+    assert_eq!(a.last_message_at, now - Duration::hours(4));
+
+    let by_count = RecipientFilter {
+        sort: RecipientSort::Messages,
+        ..window(30)
+    };
+    let page = f.store.recipients(f.server.id, &by_count).await.unwrap();
+    assert_eq!(page.recipients[0].address, "a@x.example");
+
+    let held = RecipientFilter {
+        status: Some("Held".into()),
+        ..window(30)
+    };
+    let page = f.store.recipients(f.server.id, &held).await.unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.recipients[0].address, "b@x.example");
+
+    let query = RecipientFilter {
+        query: Some("B@X".into()),
+        ..window(30)
+    };
+    let page = f.store.recipients(f.server.id, &query).await.unwrap();
+    assert_eq!(page.total, 1);
+
+    let exact = RecipientFilter {
+        address: Some("A@X.EXAMPLE".into()),
+        ..window(30)
+    };
+    let page = f.store.recipients(f.server.id, &exact).await.unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.recipients[0].messages, 2);
+
+    // an empty page past the end still reports the totals
+    let past_end = RecipientFilter {
+        offset: 5,
+        limit: 1,
+        ..window(30)
+    };
+    let page = f.store.recipients(f.server.id, &past_end).await.unwrap();
+    assert!(page.recipients.is_empty());
+    assert_eq!((page.total, page.total_messages), (2, 3));
+    let second = RecipientFilter {
+        offset: 1,
+        limit: 1,
+        ..window(30)
+    };
+    let page = f.store.recipients(f.server.id, &second).await.unwrap();
+    assert_eq!(page.recipients.len(), 1);
+    assert_eq!(page.recipients[0].address, "a@x.example");
+
+    let page = f.store.recipients(f.server.id, &window(90)).await.unwrap();
+    assert_eq!(page.total, 3);
+
+    // RLS: the other tenant sees only its own message and its own open
+    let page = f.store.recipients(other.id, &window(30)).await.unwrap();
+    assert_eq!(page.total, 1);
+    assert_eq!(page.recipients[0].messages, 1);
+    assert_eq!(page.recipients[0].opens, 1);
+    assert_eq!(page.recipients[0].clicks, 0);
+
+    // the exact rcpt_to filter on the message list
+    let listed = f
+        .store
+        .messages(
+            f.server.id,
+            &MessageFilter {
+                rcpt_to: Some("A@x.EXAMPLE".into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 2);
 }
