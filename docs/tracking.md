@@ -112,16 +112,64 @@ curl -s -X POST "$API/…/track_domains" \
 curl -s -X POST "$API/…/track_domains/{id}/verify" -H "X-Admin-API-Key: $ADMIN_KEY"
 ```
 
-A track domain must CNAME to this installation (the web hostname or the
-installation-wide track domain): the public `/track/*` endpoints resolve
-tokens regardless of the host they were reached on, so the CNAME is all
-it takes. Verification checks exactly that record and names it in the
-error until it is in place; `{"force": true}` (machine key only) skips
-the check, mirroring sending-domain verification.
+A track domain must reach this installation. Verification accepts either
+of two proofs:
+
+- **CNAME**: the domain has a CNAME record to the web hostname or to the
+  installation-wide track domain. The public `/track/*` endpoints resolve
+  tokens regardless of the host they were reached on, so the CNAME is all
+  it takes.
+- **HTTP**: when there is no such CNAME, the server fetches
+  `<web_protocol>://<track domain>/track/verify/<token>` and expects this
+  installation's answer. That works for a domain served by your own
+  reverse proxy (see [Behind a reverse proxy](#behind-a-reverse-proxy)).
+
+The error names both options and what each check found.
+`{"force": true}` (machine key only) skips the check, mirroring
+sending-domain verification. The response of every track domain carries
+`http_check_url`, the URL the HTTP check fetches.
+
+### Behind a reverse proxy
+
+A track domain does not need a CNAME to the installation. Any web server
+or proxy you run for the domain can forward the tracking paths:
+
+1. Forward every request under `/track/` (path and query unchanged) to
+   the Camelmailer **web** service, for example `http://camelmailer-web:5000`.
+   The rest of the domain can serve anything else.
+2. Set `X-Forwarded-For` to the client address, so opens and clicks
+   record where they came from. The `Host` header does not matter:
+   tokens are resolved by themselves, whatever host name reached them.
+3. Serve the domain over the protocol of `camelmailer.web_protocol`
+   (usually `https`), since tracking links use it.
+4. Verify the track domain. The CNAME check fails, so the server runs the
+   HTTP check.
+
+A minimal nginx location for `track.acme.com`:
+
+```nginx
+location /track/ {
+    proxy_pass http://camelmailer-web:5000;
+    proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    proxy_set_header X-Forwarded-Proto $scheme;
+}
+```
+
+How the HTTP check works: the token in the URL is derived from the
+installation signing key (`camelmailer.signing_key_path`) and the track
+domain's id and name, so nothing is stored and every web node answers the
+same. `GET /track/verify/{token}` answers `204 No Content` with the header
+`X-Camelmailer-Track-Proof` for a token of this installation and `404`
+for anything else; the check passes only when the proof header matches.
+A server that answers `204` to every request therefore does not pass. The
+check resolves the domain once and only connects to public addresses, it
+follows redirects on the same host only (at most three), and it gives up
+after 5 seconds. Without a signing key the HTTP check is unavailable and
+only the CNAME proves a track domain.
 
 ## The public endpoints
 
-Both endpoints are unauthenticated: the incoming request carries only an
+The endpoints are unauthenticated: the incoming request carries only an
 opaque token. They sit behind the load balancer or reverse proxy that
 terminates TLS, so the client IP is read from the first entry of the
 `X-Forwarded-For` header and the client from `User-Agent`.
@@ -139,6 +187,11 @@ token that is not a click token.
 A third public route, `GET`/`POST /track/u/{token}`, handles one-click
 unsubscribe for broadcast mail. It is documented with
 [broadcast streams and campaigns](campaigns.md).
+
+A fourth, `GET /track/verify/{token}`, answers the HTTP check of a track
+domain (see [Behind a reverse proxy](#behind-a-reverse-proxy)). It returns
+`204` with the proof header for a token of this installation and `404`
+otherwise, and records nothing.
 
 ## How tokens are created and resolved
 

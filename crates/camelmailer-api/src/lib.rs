@@ -20,6 +20,7 @@ pub mod scim;
 pub mod server_api;
 pub mod share;
 pub mod sso;
+pub mod track_proof;
 pub mod tracking;
 mod webauthn;
 pub mod webhook_send;

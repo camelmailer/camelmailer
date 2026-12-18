@@ -95,6 +95,8 @@ export type DataTableFilter = {
   columnId: string
   label: string
   options: { label: string; value: string }[]
+  /** The option selected when the table first renders (default: All). */
+  defaultValue?: string
 }
 
 const PAGE_SIZES = [10, 20, 50, 100]
@@ -172,7 +174,11 @@ export function DataTable<TData extends RowData>({
   manual?: DataTableManual
 }) {
   const [sorting, setSorting] = React.useState<SortingState>([])
-  const [columnFilters, setColumnFilters] = React.useState<ColumnFiltersState>([])
+  const [columnFilters, setColumnFilters] = React.useState<ColumnFiltersState>(() =>
+    filters
+      .filter((f) => f.defaultValue !== undefined)
+      .map((f) => ({ id: f.columnId, value: f.defaultValue })),
+  )
   const [globalFilter, setGlobalFilter] = React.useState("")
   const [rowSelection, setRowSelection] = React.useState<RowSelectionState>({})
 
