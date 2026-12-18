@@ -8395,7 +8395,7 @@ async fn recipients_aggregate_matches_the_memory_store_and_is_tenant_scoped() {
     use chrono::{Duration, DurationRound, Utc};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let f = fixtures(pool.clone()).await;
     let other = f
         .store
