@@ -1732,6 +1732,70 @@ async fn suppressed_recipients_hold_the_message() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_released_message_is_delivered_despite_the_suppression() {
+    let base = require_db!();
+    let pool = test_pool(&base).await;
+    let s = setup(pool).await;
+    let smtp = mock_smtp("250 Accepted").await;
+
+    s.store
+        .create_suppression(NewSuppression {
+            server_id: s.server.id,
+            suppression_type: "recipient".into(),
+            address: "blocked@dest.example".into(),
+            reason: Some("hard bounce".into()),
+            stream_id: None,
+        })
+        .await
+        .unwrap();
+    let id = s
+        .sink
+        .insert_message(&outgoing_message(s.server.id, "blocked@dest.example"))
+        .await
+        .unwrap();
+    let worker = Worker::new(&worker_config(smtp.port), s.store.clone());
+    assert_eq!(
+        worker.process_next().await.unwrap().unwrap(),
+        ProcessOutcome::Held
+    );
+
+    // A person releases it: the suppression check is skipped this time.
+    let released = camelmailer_core::ServerStore::release_held_message(&s.store, s.server.id, id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        released,
+        camelmailer_core::OutboundRelease::Released(_)
+    ));
+    assert_eq!(s.queue.queue_size().await.unwrap(), 1);
+    let outcome = worker.process_next().await.unwrap().unwrap();
+    assert!(
+        matches!(outcome, ProcessOutcome::Delivered { .. }),
+        "{outcome:?}"
+    );
+    assert_eq!(s.queue.queue_size().await.unwrap(), 0);
+    let stored = s
+        .sink
+        .message_by_id(s.server.id, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.status, "Sent");
+    let seen = smtp.received.lock().unwrap().clone();
+    assert!(seen.iter().any(|l| l == "RCPT TO:<blocked@dest.example>"));
+
+    // The suppression still holds the next message the pipeline queues.
+    s.sink
+        .insert_message(&outgoing_message(s.server.id, "blocked@dest.example"))
+        .await
+        .unwrap();
+    assert_eq!(
+        worker.process_next().await.unwrap().unwrap(),
+        ProcessOutcome::Held
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stream_scoped_suppression_holds_broadcast_but_not_transactional() {
     use camelmailer_core::{NewStream, ServerStore};
 

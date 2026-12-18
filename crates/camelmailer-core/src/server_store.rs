@@ -39,6 +39,36 @@ pub enum OutboundRetry {
     ContentPurged,
 }
 
+/// What asking to release a held outgoing message did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum OutboundRelease {
+    /// Back in the queue as a manual release; the record shows it `Pending`.
+    /// The worker skips the checks that held it.
+    Released(Box<MessageRecord>),
+    /// No message of the server with that id.
+    NotFound,
+    /// An incoming message: those are released with the inbound retry or
+    /// bypass instead.
+    Incoming,
+    /// The message is not held.
+    NotHeld { status: String },
+    /// Retention already removed its content, so there is nothing to send.
+    ContentPurged,
+}
+
+/// What asking to delete a held outgoing message did.
+#[derive(Debug, Clone, PartialEq)]
+pub enum HeldDeletion {
+    /// The message and everything recorded for it are gone.
+    Deleted,
+    /// No message of the server with that id.
+    NotFound,
+    /// An incoming message; only held outgoing mail is deleted this way.
+    Incoming,
+    /// The message is not held.
+    NotHeld { status: String },
+}
+
 /// Filter for listing messages (all fields optional). Pagination is applied
 /// by the handler; this only narrows the result set.
 #[derive(Debug, Clone, Default)]
@@ -738,6 +768,35 @@ pub trait ServerStore: Send + Sync {
         message_id: i64,
     ) -> Result<OutboundRetry, StoreError>;
 
+    /// Release a held outgoing message: it goes back into the queue marked
+    /// as a manual release, so the worker sends it without the checks that
+    /// held it (the suppression list). Only `Held` outgoing messages.
+    async fn release_held_message(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<OutboundRelease, StoreError>;
+
+    /// Delete a held outgoing message with everything recorded for it
+    /// (deliveries, opens, links, clicks, tracking tokens, queue rows, share
+    /// links), as data retention does. Only `Held` outgoing messages.
+    async fn delete_held_message(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<HeldDeletion, StoreError>;
+
+    /// Ids of the server's outgoing messages with `status`, above
+    /// `after_id`, ascending, at most `limit`. Feeds the bulk actions that
+    /// work on everything matching a status.
+    async fn outgoing_message_ids(
+        &self,
+        server_id: Id,
+        status: &str,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<i64>, StoreError>;
+
     // templates (config; server-scoped)
     async fn list_templates(&self, server_id: Id) -> Result<Vec<Template>, StoreError>;
     async fn template_by_permalink(
@@ -1310,6 +1369,32 @@ impl ServerStore for crate::store::MemoryStore {
         message_id: i64,
     ) -> Result<OutboundRetry, StoreError> {
         Ok(self.requeue_outbound(server_id, message_id))
+    }
+
+    async fn release_held_message(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<OutboundRelease, StoreError> {
+        Ok(self.release_held(server_id, message_id))
+    }
+
+    async fn delete_held_message(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> Result<HeldDeletion, StoreError> {
+        Ok(self.delete_held(server_id, message_id))
+    }
+
+    async fn outgoing_message_ids(
+        &self,
+        server_id: Id,
+        status: &str,
+        after_id: i64,
+        limit: i64,
+    ) -> Result<Vec<i64>, StoreError> {
+        Ok(self.outgoing_ids_with_status(server_id, status, after_id, limit))
     }
 
     async fn list_templates(&self, server_id: Id) -> Result<Vec<Template>, StoreError> {
@@ -2933,5 +3018,120 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_held_outgoing_message_is_released_once() {
+        let store = MemoryStore::new();
+        let held = store.insert_message_record(queued(1, None)).id;
+        store.set_message_status(held, "Held");
+
+        // another server does not reach it
+        assert_eq!(
+            store.release_held_message(2, held).await.unwrap(),
+            OutboundRelease::NotFound
+        );
+        let OutboundRelease::Released(record) = store.release_held_message(1, held).await.unwrap()
+        else {
+            panic!("a held message is released");
+        };
+        assert_eq!(record.status, "Pending");
+        assert!(!record.held);
+        // released, it is no longer held
+        assert_eq!(
+            store.release_held_message(1, held).await.unwrap(),
+            OutboundRelease::NotHeld {
+                status: "Pending".into()
+            }
+        );
+
+        let purged = store.insert_message_record(queued(1, None)).id;
+        store.set_message_status(purged, "Held");
+        store.purge_message_content(purged);
+        assert_eq!(
+            store.release_held_message(1, purged).await.unwrap(),
+            OutboundRelease::ContentPurged
+        );
+
+        let mut incoming = queued(1, None);
+        incoming.scope = MessageScope::Incoming;
+        let incoming = store.insert_message_record(incoming).id;
+        store.set_message_status(incoming, "Held");
+        assert_eq!(
+            store.release_held_message(1, incoming).await.unwrap(),
+            OutboundRelease::Incoming
+        );
+    }
+
+    #[tokio::test]
+    async fn deleting_a_held_message_removes_it_and_its_records() {
+        let store = MemoryStore::new();
+        let held = store.insert_message_record(queued(1, None)).id;
+        store.set_message_status(held, "Held");
+        store.insert_delivery_record(
+            held,
+            DeliveryRecord {
+                id: 1,
+                status: "Held".into(),
+                details: Some("recipient is on the suppression list".into()),
+                output: None,
+                sent_with_ssl: false,
+                created_at: Utc::now(),
+            },
+        );
+        let sent = store.insert_message_record(queued(1, None)).id;
+        store.set_message_status(sent, "Sent");
+
+        assert_eq!(
+            store.delete_held_message(2, held).await.unwrap(),
+            HeldDeletion::NotFound
+        );
+        assert_eq!(
+            store.delete_held_message(1, sent).await.unwrap(),
+            HeldDeletion::NotHeld {
+                status: "Sent".into()
+            }
+        );
+        assert_eq!(
+            store.delete_held_message(1, held).await.unwrap(),
+            HeldDeletion::Deleted
+        );
+        assert!(store.message(1, held).await.unwrap().is_none());
+        assert!(store.deliveries(1, held).await.unwrap().is_empty());
+        assert!(store.message(1, sent).await.unwrap().is_some());
+        assert_eq!(
+            store.delete_held_message(1, held).await.unwrap(),
+            HeldDeletion::NotFound
+        );
+    }
+
+    #[tokio::test]
+    async fn outgoing_ids_by_status_page_by_id_and_stay_in_the_tenant() {
+        let store = MemoryStore::new();
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            let id = store.insert_message_record(queued(1, None)).id;
+            store.set_message_status(id, "Held");
+            held.push(id);
+        }
+        let other = store.insert_message_record(queued(2, None)).id;
+        store.set_message_status(other, "Held");
+        let soft = store.insert_message_record(queued(1, None)).id;
+        store.set_message_status(soft, "SoftFail");
+
+        let first = store.outgoing_message_ids(1, "Held", 0, 2).await.unwrap();
+        assert_eq!(first, held[..2]);
+        let rest = store
+            .outgoing_message_ids(1, "Held", first[1], 2)
+            .await
+            .unwrap();
+        assert_eq!(rest, held[2..]);
+        assert_eq!(
+            store
+                .outgoing_message_ids(1, "SoftFail", 0, 10)
+                .await
+                .unwrap(),
+            vec![soft]
+        );
     }
 }

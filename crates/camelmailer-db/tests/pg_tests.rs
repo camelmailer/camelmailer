@@ -7,11 +7,11 @@
 //! parallel without interfering.
 
 use camelmailer_core::{
-    AdminStore, CredentialType, DomainOwner, IdempotencyRequest, ImportClick, ImportDelivery,
-    ImportEvent, ImportMessage, MessageFilter, MessageScope, NewOrgEmailDomain,
+    AdminStore, CredentialType, DomainOwner, HeldDeletion, IdempotencyRequest, ImportClick,
+    ImportDelivery, ImportEvent, ImportMessage, MessageFilter, MessageScope, NewOrgEmailDomain,
     NewOrgSsoConnection, NewOrganization, NewRoute, NewServer, NewWebhook, OrgSsoConnectionUpdate,
-    OrgSsoStore, OutboundRetry, QueuedMessage, Role, RouteMode, SendPlanItem, ServerMode,
-    ServerStore, SsoKind, Store, StoreSendOutcome, TrackingStore, TrackingTarget,
+    OrgSsoStore, OutboundRelease, OutboundRetry, QueuedMessage, Role, RouteMode, SendPlanItem,
+    ServerMode, ServerStore, SsoKind, Store, StoreSendOutcome, TrackingStore, TrackingTarget,
 };
 use camelmailer_db::{PgMessageSink, PgStore};
 use rand::RngExt;
@@ -7670,6 +7670,248 @@ async fn an_outgoing_message_is_sent_again_on_request() {
             .unwrap(),
         OutboundRetry::NotFound
     );
+}
+
+/// Whether a message's queue row is a manual release. `None` when the
+/// message is not queued.
+async fn queue_row_manual(pool: &PgPool, message_id: i64) -> Option<bool> {
+    sqlx::query_scalar("SELECT manual FROM queued_messages WHERE message_id = $1")
+        .bind(message_id)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_held_message_is_released_as_a_manual_queue_row() {
+    let base = require_db!();
+    let pool = test_pool(&base).await;
+    let f = fixtures(pool.clone()).await;
+    let sink = PgMessageSink::new(f.store.clone());
+    let mut outgoing = message_for(f.server.id, "rainer@dest.example");
+    outgoing.scope = MessageScope::Outgoing;
+    let id = sink.insert_message(&outgoing).await.unwrap();
+    // queued by the pipeline: not manual
+    assert_eq!(queue_row_manual(&pool, id).await, Some(false));
+
+    // A hold completes the queue row.
+    sqlx::query("DELETE FROM queued_messages WHERE message_id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    set_message(&pool, f.server.id, id, "status = 'Held', held = TRUE").await;
+
+    let other = f
+        .store
+        .create_server(NewServer {
+            organization_id: f.organization.id,
+            name: "Other".into(),
+            permalink: "other-release".into(),
+            mode: ServerMode::Live,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        f.store.release_held_message(other.id, id).await.unwrap(),
+        OutboundRelease::NotFound
+    );
+    assert_eq!(queue_row(&pool, id).await, None);
+
+    let OutboundRelease::Released(record) =
+        f.store.release_held_message(f.server.id, id).await.unwrap()
+    else {
+        panic!("a held message must be released");
+    };
+    assert_eq!(record.status, "Pending");
+    assert!(!record.held);
+    assert_eq!(queue_row(&pool, id).await, Some((0, true, false)));
+    assert_eq!(queue_row_manual(&pool, id).await, Some(true));
+
+    // Released, it is no longer held.
+    assert_eq!(
+        f.store.release_held_message(f.server.id, id).await.unwrap(),
+        OutboundRelease::NotHeld {
+            status: "Pending".into()
+        }
+    );
+
+    // Content removed by retention: nothing to send, nothing queued.
+    sqlx::query("DELETE FROM queued_messages WHERE message_id = $1")
+        .bind(id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    set_message(
+        &pool,
+        f.server.id,
+        id,
+        "status = 'Held', raw_message = ''::bytea, content_purged_at = now()",
+    )
+    .await;
+    assert_eq!(
+        f.store.release_held_message(f.server.id, id).await.unwrap(),
+        OutboundRelease::ContentPurged
+    );
+    assert_eq!(queue_row(&pool, id).await, None);
+
+    // An incoming message is released through the inbound endpoints.
+    let incoming = sink
+        .insert_message(&message_for(f.server.id, "support@tenant-a.example"))
+        .await
+        .unwrap();
+    set_message(&pool, f.server.id, incoming, "status = 'Held'").await;
+    assert_eq!(
+        f.store
+            .release_held_message(f.server.id, incoming)
+            .await
+            .unwrap(),
+        OutboundRelease::Incoming
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_held_message_removes_what_retention_would() {
+    let base = require_db!();
+    let pool = test_pool(&base).await;
+    let f = fixtures(pool.clone()).await;
+    let sink = PgMessageSink::new(f.store.clone());
+    let mut outgoing = message_for(f.server.id, "rainer@dest.example");
+    outgoing.scope = MessageScope::Outgoing;
+    let held = sink.insert_message(&outgoing).await.unwrap();
+    let sent = sink.insert_message(&outgoing).await.unwrap();
+    sink.record_delivery(
+        f.server.id,
+        held,
+        "Held",
+        "recipient is on the suppression list",
+        "",
+        false,
+        None,
+    )
+    .await
+    .unwrap();
+    set_message(&pool, f.server.id, sent, "status = 'Sent'").await;
+    // a bounce that points at the held message keeps its row
+    let bounce = sink
+        .insert_message(&message_for(f.server.id, "rp@tenant-a.example"))
+        .await
+        .unwrap();
+    set_message(
+        &pool,
+        f.server.id,
+        bounce,
+        &format!("bounce_for_id = {held}"),
+    )
+    .await;
+    assert!(queue_row(&pool, held).await.is_some());
+
+    let other = f
+        .store
+        .create_server(NewServer {
+            organization_id: f.organization.id,
+            name: "Other".into(),
+            permalink: "other-delete".into(),
+            mode: ServerMode::Live,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        f.store.delete_held_message(other.id, held).await.unwrap(),
+        HeldDeletion::NotFound
+    );
+    assert_eq!(
+        f.store
+            .delete_held_message(f.server.id, sent)
+            .await
+            .unwrap(),
+        HeldDeletion::NotHeld {
+            status: "Sent".into()
+        }
+    );
+    assert_eq!(
+        f.store
+            .delete_held_message(f.server.id, bounce)
+            .await
+            .unwrap(),
+        HeldDeletion::Incoming
+    );
+
+    assert_eq!(
+        f.store
+            .delete_held_message(f.server.id, held)
+            .await
+            .unwrap(),
+        HeldDeletion::Deleted
+    );
+    assert!(ServerStore::message(&f.store, f.server.id, held)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(ServerStore::deliveries(&f.store, f.server.id, held)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(queue_row(&pool, held).await, None);
+    let bounce_record = ServerStore::message(&f.store, f.server.id, bounce)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bounce_record.bounce_for_id, None);
+    assert!(ServerStore::message(&f.store, f.server.id, sent)
+        .await
+        .unwrap()
+        .is_some());
+}
+
+#[tokio::test]
+async fn outgoing_ids_by_status_page_by_id_inside_the_tenant() {
+    let base = require_db!();
+    let pool = test_pool(&base).await;
+    let f = fixtures(pool.clone()).await;
+    let sink = PgMessageSink::new(f.store.clone());
+    let mut outgoing = message_for(f.server.id, "rainer@dest.example");
+    outgoing.scope = MessageScope::Outgoing;
+    let mut held = Vec::new();
+    for _ in 0..3 {
+        let id = sink.insert_message(&outgoing).await.unwrap();
+        set_message(&pool, f.server.id, id, "status = 'Held'").await;
+        held.push(id);
+    }
+    let soft = sink.insert_message(&outgoing).await.unwrap();
+    set_message(&pool, f.server.id, soft, "status = 'SoftFail'").await;
+    let incoming = sink
+        .insert_message(&message_for(f.server.id, "support@tenant-a.example"))
+        .await
+        .unwrap();
+    set_message(&pool, f.server.id, incoming, "status = 'Held'").await;
+
+    let first = f
+        .store
+        .outgoing_message_ids(f.server.id, "Held", 0, 2)
+        .await
+        .unwrap();
+    assert_eq!(first, held[..2]);
+    let rest = f
+        .store
+        .outgoing_message_ids(f.server.id, "Held", first[1], 2)
+        .await
+        .unwrap();
+    assert_eq!(rest, held[2..]);
+    assert_eq!(
+        f.store
+            .outgoing_message_ids(f.server.id, "SoftFail", 0, 10)
+            .await
+            .unwrap(),
+        vec![soft]
+    );
+    // RLS keeps another server's view empty
+    assert!(f
+        .store
+        .outgoing_message_ids(f.server.id + 1000, "Held", 0, 10)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 /// Issue #81: `complete`, `retry` and `defer` change a queue row only while

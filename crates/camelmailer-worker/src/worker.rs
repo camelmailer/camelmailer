@@ -1248,14 +1248,20 @@ impl Worker {
         // Suppression list check (tenant-scoped, RLS-protected). Stream-aware:
         // a server-wide (stream_id NULL) or this-stream suppression blocks it,
         // so a broadcast opt-out never holds transactional mail.
-        if camelmailer_core::ServerStore::address_suppressed(
-            &self.store,
-            message.server_id,
-            &message.rcpt_to,
-            message.stream_id,
-        )
-        .await
-        .map_err(|e| sqlx::Error::Protocol(e.to_string()))?
+        //
+        // A row a person released by hand (`queued.manual`) skips every check
+        // that holds mail, as in Postal's `hold_if_*` steps: the person saw
+        // the hold and chose to send anyway. Any later hold check (server
+        // mode, for example) has to test `queued.manual` the same way.
+        if !queued.manual
+            && camelmailer_core::ServerStore::address_suppressed(
+                &self.store,
+                message.server_id,
+                &message.rcpt_to,
+                message.stream_id,
+            )
+            .await
+            .map_err(|e| sqlx::Error::Protocol(e.to_string()))?
         {
             let details = "recipient is on the suppression list";
             let payload = self.message_payload(message, details);
