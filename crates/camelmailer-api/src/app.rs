@@ -82,6 +82,9 @@ pub struct ApiState {
     pub dns_check_resolver: Option<Arc<dyn crate::dns_checks::DnsCheckResolver>>,
     /// The last full DNS check run, reused for a minute.
     pub dns_checks_cache: Arc<crate::dns_checks::DnsChecksCache>,
+    /// The HTTP leg of the track-domain check (`GET /track/verify/{token}`
+    /// on the track domain); tests inject a fake.
+    pub track_proof_fetcher: Arc<dyn crate::track_proof::TrackProofFetcher>,
 }
 
 impl ApiState {
@@ -118,6 +121,7 @@ impl ApiState {
             spf_resolver: None,
             dns_check_resolver: None,
             dns_checks_cache: Arc::default(),
+            track_proof_fetcher: Arc::new(crate::track_proof::HttpTrackProofFetcher),
         })
     }
 
@@ -146,6 +150,7 @@ impl ApiState {
             spf_resolver: None,
             dns_check_resolver: None,
             dns_checks_cache: Arc::default(),
+            track_proof_fetcher: Arc::new(crate::track_proof::HttpTrackProofFetcher),
         })
     }
 
@@ -328,6 +333,7 @@ impl ApiState {
             spf_resolver: None,
             dns_check_resolver: None,
             dns_checks_cache: Arc::default(),
+            track_proof_fetcher: Arc::new(crate::track_proof::HttpTrackProofFetcher),
         })
     }
 
@@ -354,6 +360,16 @@ impl ApiState {
         let mut state = (*self).clone();
         state.dns_check_resolver = Some(resolver);
         state.dns_checks_cache = Arc::default();
+        Arc::new(state)
+    }
+
+    /// Use `fetcher` for the HTTP check of track domains (tests).
+    pub fn with_track_proof_fetcher(
+        self: Arc<Self>,
+        fetcher: Arc<dyn crate::track_proof::TrackProofFetcher>,
+    ) -> Arc<Self> {
+        let mut state = (*self).clone();
+        state.track_proof_fetcher = fetcher;
         Arc::new(state)
     }
 

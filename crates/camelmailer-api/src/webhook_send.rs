@@ -179,6 +179,8 @@ pub fn sample_payload(event: &str, uuid: &str) -> Value {
                 "mail_from": "sender@yourdomain.com",
                 "scope": "outgoing",
                 "bounce": false,
+                "message_id": "original@example.com",
+                "tag": null,
             },
             "details": sample_details(event),
         })
@@ -282,6 +284,11 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("accepted"));
+        assert_eq!(
+            payload["payload"]["message"]["message_id"],
+            "original@example.com"
+        );
+        assert!(payload["payload"]["message"]["tag"].is_null());
     }
 
     #[test]

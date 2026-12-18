@@ -381,6 +381,9 @@ fn track_domain_json(state: &ApiState, domain: &camelmailer_core::TrackDomain) -
             "type": "CNAME",
             "value": state.config.camelmailer.web_hostname,
         },
+        // The URL verification fetches when the CNAME does not point here
+        // (a reverse proxy that forwards /track/*); null without a signing key.
+        "http_check_url": crate::track_proof::check_url(state, domain),
     })
 }
 
@@ -524,27 +527,34 @@ pub(crate) async fn track_domains_verify(
         if !global_track.is_empty() {
             targets.push(global_track);
         }
-        match state.dns_resolver.cname(&domain.name).await {
+        // Either proof will do: a CNAME to this installation, or the HTTP
+        // check through whatever serves the domain (a reverse proxy that
+        // forwards /track/*).
+        let cname = match state.dns_resolver.cname(&domain.name).await {
             Ok(Some(target))
-                if targets.contains(&target.trim_end_matches('.').to_ascii_lowercase()) => {}
-            Ok(_) => {
-                return render_validation_error(
-                    Some(&start),
-                    &format!(
-                        "The track domain does not point here yet: publish a CNAME record \
-                         at {} with the value \"{}\", wait for DNS to propagate, then retry",
-                        domain.name, targets[0]
-                    ),
-                )
+                if targets.contains(&target.trim_end_matches('.').to_ascii_lowercase()) =>
+            {
+                Ok(())
             }
-            Err(error) => {
+            Ok(Some(target)) => Err(format!("the CNAME points at {target}")),
+            Ok(None) => Err("there is no CNAME record".to_string()),
+            Err(error) => Err(format!("the CNAME lookup failed: {error}")),
+        };
+        if let Err(cname_problem) = cname {
+            if let Err(http_problem) = crate::track_proof::prove(&state, &domain).await {
                 return render_validation_error(
                     Some(&start),
                     &format!(
-                        "Could not check the CNAME record at {}: {error}",
-                        domain.name
+                        "The track domain {name} does not reach this installation yet. Either \
+                         publish a CNAME record at {name} with the value \"{target}\", or forward \
+                         {protocol}://{name}/track/* to this installation's web service through \
+                         your reverse proxy. Then retry. CNAME check: {cname_problem}. HTTP \
+                         check: {http_problem}.",
+                        name = domain.name,
+                        target = targets[0],
+                        protocol = state.config.camelmailer.web_protocol,
                     ),
-                )
+                );
             }
         }
     }

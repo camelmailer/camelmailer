@@ -575,6 +575,33 @@ export type PasskeyCredential = {
 
 export type Pagination = { page: number; per_page: number; total: number; total_pages: number }
 
+/// One outgoing recipient over a time window (`GET /api/v2/server/recipients`).
+export type Recipient = {
+  address: string
+  messages: number
+  sent: number
+  pending: number
+  held: number
+  soft_fail: number
+  hard_fail: number
+  bounced: number
+  opens: number
+  clicks: number
+  first_message_at: string
+  last_message_at: string
+  latest_status: string
+  latest_message_id: number
+}
+
+export type RecipientWindow = { from: string; to: string }
+
+export type RecipientList = {
+  recipients: Recipient[]
+  window: RecipientWindow
+  totals: { recipients: number; messages: number }
+  pagination: Pagination
+}
+
 // DMARC monitoring
 export type HealthStatus = "ok" | "warning" | "missing"
 
@@ -1388,6 +1415,14 @@ export function serverApi(auth: ServerAuth) {
         h,
       ),
     message: (id: number) => api.get<{ message: Message }>(`/api/v2/server/messages/${id}`, h),
+    // Distinct outgoing recipients over a time window, paged by the server.
+    recipients: (params = "") =>
+      api.get<RecipientList>(`/api/v2/server/recipients${params}`, h),
+    recipient: (address: string, params = "") =>
+      api.get<{ recipient: Recipient; window: RecipientWindow }>(
+        `/api/v2/server/recipients/${encodeURIComponent(address)}${params}`,
+        h,
+      ),
     deliveries: (id: number) =>
       api.get<{ deliveries: Delivery[] }>(`/api/v2/server/messages/${id}/deliveries`, h),
     raw: (id: number) => api.get<{ raw: string }>(`/api/v2/server/messages/${id}/raw`, h),

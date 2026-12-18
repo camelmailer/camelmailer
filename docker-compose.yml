@@ -15,6 +15,13 @@ x-app: &app
   environment: &app-env
     DATABASE_URL: postgres://camelmailer:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/camelmailer
     RUST_LOG: ${RUST_LOG:-info}
+    # How this host appears on the dashboard's Infrastructure page. Docker
+    # gives every new container a random host name and a private address
+    # (172.x), so set both per host in .env. Empty keeps the config file's
+    # cluster.node_name and cluster.public_addresses.
+    CAMELMAILER_NODE_NAME: ${CAMELMAILER_NODE_NAME:-}
+    # The public addresses receivers see, comma separated.
+    CAMELMAILER_PUBLIC_ADDRESSES: ${CAMELMAILER_PUBLIC_ADDRESSES:-}
     # To use a config file (DKIM signing key, DNS names, TLS, relays …),
     # uncomment the volume below and this variable:
     # CAMELMAILER_CONFIG_FILE_PATH: /config/camelmailer.yml

@@ -8,7 +8,6 @@ use camelmailer_core::{
 };
 use camelmailer_db::{PgMessageSink, PgQueue, PgStore};
 use camelmailer_worker::{ProcessOutcome, Worker};
-use rand::RngExt;
 use sqlx::{PgPool, Postgres};
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -30,32 +29,17 @@ macro_rules! require_db {
     };
 }
 
-async fn test_pool_with_connections(base: &str, max_connections: u32) -> PgPool {
-    let name: String = {
-        let mut rng = rand::rng();
-        (0..12)
-            .map(|_| char::from(b'a' + rng.random_range(0..26)))
-            .collect()
-    };
-    let db_name = format!("cm_test_{name}");
-    let admin_pool = camelmailer_db::connect(base, 1).await.unwrap();
-    sqlx::query(&format!("CREATE DATABASE {db_name}"))
-        .execute(&admin_pool)
-        .await
-        .unwrap();
-    admin_pool.close().await;
-    let position = base.rfind('/').unwrap();
-    let pool = camelmailer_db::connect(
-        &format!("{}/{}", &base[..position], db_name),
-        max_connections,
-    )
-    .await
-    .unwrap();
-    camelmailer_db::migrate(&pool).await.unwrap();
-    pool
+#[path = "../../camelmailer-db/tests/support/test_database.rs"]
+mod test_database;
+use test_database::TestDatabase;
+
+/// Create a throwaway database with `max_connections` pool connections. The
+/// returned guard drops the database; keep it alive for the whole test.
+async fn test_pool_with_connections(base: &str, max_connections: u32) -> (TestDatabase, PgPool) {
+    TestDatabase::create(base, max_connections).await
 }
 
-async fn test_pool(base: &str) -> PgPool {
+async fn test_pool(base: &str) -> (TestDatabase, PgPool) {
     test_pool_with_connections(base, 2).await
 }
 
@@ -376,7 +360,7 @@ fn outgoing_message(server_id: camelmailer_core::Id, rcpt_to: &str) -> QueuedMes
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accepted_messages_are_enqueued_automatically() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     s.sink
         .insert_message(&outgoing_message(s.server.id, "user@dest.example"))
@@ -388,7 +372,7 @@ async fn accepted_messages_are_enqueued_automatically() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn outgoing_messages_are_delivered_via_the_relay_and_webhooked() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
     let hook = mock_http(axum::http::StatusCode::OK).await;
@@ -435,12 +419,50 @@ async fn outgoing_messages_are_delivered_via_the_relay_and_webhooked() {
         hooks[0]["payload"]["message"]["rcpt_to"],
         "user@dest.example"
     );
+    // a message without a Message-ID header or tag carries explicit nulls
+    assert!(hooks[0]["payload"]["message"]["message_id"].is_null());
+    assert!(hooks[0]["payload"]["message"]["tag"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delivery_webhooks_carry_the_message_id_header_and_tag() {
+    let base = require_db!();
+    let (_db, pool) = test_pool(&base).await;
+    let s = setup(pool).await;
+    let smtp = mock_smtp("250 Accepted").await;
+    let hook = mock_http(axum::http::StatusCode::OK).await;
+    s.store
+        .create_webhook(NewWebhook::all(s.server.id, "hook", &hook.url, false))
+        .await
+        .unwrap();
+
+    let mut message = outgoing_message(s.server.id, "user@dest.example");
+    message.raw_message =
+        b"Message-ID: <order-123.abc@mail.example>\r\nSubject: Pipeline\r\n\r\nHello.\r\n".to_vec();
+    message.tag = Some("order-confirmation".into());
+    s.sink.insert_message(&message).await.unwrap();
+
+    let worker = Worker::new(&worker_config(smtp.port), s.store.clone());
+    assert!(matches!(
+        worker.process_next().await.unwrap().unwrap(),
+        ProcessOutcome::Delivered { .. }
+    ));
+    worker.drain_webhooks().await.unwrap();
+
+    let hooks = hook.requests.lock().unwrap().clone();
+    assert_eq!(hooks.len(), 1);
+    assert_eq!(hooks[0]["event"], "MessageSent");
+    assert_eq!(
+        hooks[0]["payload"]["message"]["message_id"],
+        "order-123.abc@mail.example"
+    );
+    assert_eq!(hooks[0]["payload"]["message"]["tag"], "order-confirmation");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deleting_a_webhook_during_sent_fanout_cannot_requeue_accepted_mail() {
     let base = require_db!();
-    let pool = test_pool_with_connections(&base, 4).await;
+    let (_db, pool) = test_pool_with_connections(&base, 4).await;
     let s = setup(pool.clone()).await;
     let smtp = mock_smtp("250 Accepted").await;
     let webhook = s
@@ -515,7 +537,7 @@ async fn deleting_a_webhook_during_sent_fanout_cannot_requeue_accepted_mail() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn disabled_return_path_envelope_preserves_the_submitted_sender() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
     s.sink
@@ -542,7 +564,7 @@ async fn disabled_return_path_envelope_preserves_the_submitted_sender() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_return_path_domains_preserve_the_submitted_envelope_sender() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
 
@@ -572,7 +594,7 @@ async fn invalid_return_path_domains_preserve_the_submitted_envelope_sender() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn valid_return_path_domains_are_normalized_before_sending() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
 
@@ -597,7 +619,7 @@ async fn valid_return_path_domains_are_normalized_before_sending() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn soft_failures_are_requeued_with_backoff_and_delayed_webhook() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool.clone()).await;
     let smtp = mock_smtp("421 Try again later").await;
     let hook = mock_http(axum::http::StatusCode::OK).await;
@@ -631,6 +653,9 @@ async fn soft_failures_are_requeued_with_backoff_and_delayed_webhook() {
 
     let hooks = hook.requests.lock().unwrap().clone();
     assert_eq!(hooks[0]["event"], "MessageDelayed");
+    let message = &hooks[0]["payload"]["message"];
+    assert!(message.get("message_id").is_some());
+    assert!(message.get("tag").is_some());
 
     // nothing ready right now → the worker sees an empty queue
     assert!(worker.process_next().await.unwrap().is_none());
@@ -639,7 +664,7 @@ async fn soft_failures_are_requeued_with_backoff_and_delayed_webhook() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hard_failures_leave_the_queue_and_fire_failure_webhook() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("550 No such user").await;
     let hook = mock_http(axum::http::StatusCode::OK).await;
@@ -673,7 +698,7 @@ async fn hard_failures_leave_the_queue_and_fire_failure_webhook() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn webhooks_fire_only_for_subscribed_events() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
     let failures_hook = mock_http(axum::http::StatusCode::OK).await;
@@ -717,7 +742,7 @@ async fn webhooks_fire_only_for_subscribed_events() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn webhook_requests_carry_the_configured_custom_headers() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
     let hook = mock_http_full(axum::http::StatusCode::OK).await;
@@ -760,7 +785,7 @@ async fn webhook_requests_carry_the_configured_custom_headers() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn attempts_exhaust_into_terminal_failure() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("421 Still broken").await;
 
@@ -800,7 +825,7 @@ async fn attempts_exhaust_into_terminal_failure() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inbound_dsn_bounces_are_classified_from_their_status_fields() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let worker = Worker::new(&worker_config(1), s.store.clone());
 
@@ -882,7 +907,7 @@ async fn inbound_dsn_bounces_are_classified_from_their_status_fields() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unmatched_failed_dsns_with_a_route_are_posted_to_the_endpoint() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let endpoint = mock_http(axum::http::StatusCode::OK).await;
     let domain = s
@@ -944,7 +969,7 @@ async fn unmatched_failed_dsns_with_a_route_are_posted_to_the_endpoint() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inbound_dsns_correlate_only_the_first_matching_original_and_fire_one_webhook() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
     let hook = mock_http(axum::http::StatusCode::OK).await;
@@ -1195,7 +1220,7 @@ async fn inbound_dsns_correlate_only_the_first_matching_original_and_fire_one_we
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_already_bounced_queue_row_is_completed_without_another_smtp_send() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
     let hook = mock_http(axum::http::StatusCode::OK).await;
@@ -1313,7 +1338,7 @@ async fn assert_in_flight_smtp_result_loses_to_bounce(final_reply: &'static str)
     let Some(base) = base_url() else {
         return;
     };
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = paused_mock_smtp(final_reply).await;
     let hook = mock_http(axum::http::StatusCode::OK).await;
@@ -1439,7 +1464,7 @@ async fn in_flight_hard_failure_cannot_replace_a_correlated_bounce() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn non_failure_dsns_do_not_bounce_the_original_or_emit_webhooks() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
     let hook = mock_http(axum::http::StatusCode::OK).await;
@@ -1527,7 +1552,7 @@ async fn non_failure_dsns_do_not_bounce_the_original_or_emit_webhooks() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn return_path_auto_replies_do_not_bounce_quoted_originals() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
     let original_id = s
@@ -1589,7 +1614,7 @@ async fn return_path_auto_replies_do_not_bounce_quoted_originals() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn infected_return_path_dsns_are_held_before_correlation() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
     let clamd_port = mock_clamd("stream: Eicar-Test-Signature FOUND").await;
@@ -1659,7 +1684,7 @@ async fn housekeeping_prunes_expired_api_request_log_entries() {
     use camelmailer_core::ServerStore;
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool.clone()).await;
     let worker = Worker::new(&worker_config(1), s.store.clone());
 
@@ -1704,7 +1729,7 @@ async fn housekeeping_prunes_expired_api_request_log_entries() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn suppressed_recipients_hold_the_message() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
 
@@ -1734,7 +1759,7 @@ async fn suppressed_recipients_hold_the_message() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_released_message_is_delivered_despite_the_suppression() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
 
@@ -1800,7 +1825,7 @@ async fn stream_scoped_suppression_holds_broadcast_but_not_transactional() {
     use camelmailer_core::{NewStream, ServerStore};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
 
@@ -1859,7 +1884,7 @@ async fn server_wide_suppression_holds_on_every_stream() {
     use camelmailer_core::{NewStream, ServerStore};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
 
@@ -1916,7 +1941,7 @@ async fn server_wide_suppression_holds_on_every_stream() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn incoming_route_messages_are_posted_to_their_endpoint() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let endpoint = mock_http(axum::http::StatusCode::OK).await;
 
@@ -1961,7 +1986,7 @@ async fn incoming_route_messages_are_posted_to_their_endpoint() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn incoming_messages_without_an_endpoint_are_completed_silently() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
 
     let mut message = outgoing_message(s.server.id, "info@org.example");
@@ -1977,7 +2002,7 @@ async fn incoming_messages_without_an_endpoint_are_completed_silently() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deliveries_and_status_are_recorded_by_the_worker() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
 
@@ -2071,7 +2096,7 @@ async fn webhook_payloads_are_signed_and_verifiable() {
     use rsa::signature::Verifier;
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
     let hook = mock_http_full(axum::http::StatusCode::OK).await;
@@ -2122,7 +2147,7 @@ async fn webhook_payloads_are_signed_and_verifiable() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn failing_webhooks_are_retried_with_backoff_and_logged() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
     let hook = mock_http(axum::http::StatusCode::INTERNAL_SERVER_ERROR).await;
@@ -2163,7 +2188,7 @@ async fn failing_webhooks_are_retried_with_backoff_and_logged() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn webhook_to_a_blocked_host_is_refused_by_the_ssrf_guard() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     // The mock binds to loopback — a non-global address the guard blocks.
     let hook = mock_http(axum::http::StatusCode::OK).await;
@@ -2216,7 +2241,7 @@ async fn webhook_to_a_blocked_host_is_refused_by_the_ssrf_guard() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn outgoing_mail_with_an_authenticated_domain_is_dkim_signed() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
 
@@ -2260,7 +2285,7 @@ async fn outgoing_mail_with_an_authenticated_domain_is_dkim_signed() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn outgoing_mail_uses_the_domain_dkim_key_when_present() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
 
@@ -2299,7 +2324,7 @@ async fn outgoing_mail_uses_the_domain_dkim_key_when_present() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn outgoing_mail_without_a_domain_is_not_dkim_signed() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
 
@@ -2412,7 +2437,7 @@ fn incoming_message(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clean_incoming_mail_is_inspected_and_scored_not_spam() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let (_domain, route) = incoming_route_setup(&s).await;
     let rspamd_port = mock_rspamd(0.5, "no action").await;
@@ -2449,7 +2474,7 @@ async fn clean_incoming_mail_is_inspected_and_scored_not_spam() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spam_failure_mail_is_held() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let (_domain, route) = incoming_route_setup(&s).await;
     let rspamd_port = mock_rspamd(25.0, "reject").await;
@@ -2489,7 +2514,7 @@ async fn spam_failure_mail_is_held() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn virus_mail_is_held_with_the_signature_recorded() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let (_domain, route) = incoming_route_setup(&s).await;
     let clamd_port = mock_clamd("stream: Eicar-Test-Signature FOUND").await;
@@ -2526,7 +2551,7 @@ async fn virus_mail_is_held_with_the_signature_recorded() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clean_virus_scan_passes() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let (_domain, route) = incoming_route_setup(&s).await;
     let clamd_port = mock_clamd("stream: OK").await;
@@ -2575,7 +2600,7 @@ async fn html_outgoing_mail_gets_click_links_rewritten_and_an_open_pixel() {
     use tower::ServiceExt;
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
     let hook = mock_http(axum::http::StatusCode::OK).await;
@@ -2698,7 +2723,7 @@ async fn html_outgoing_mail_gets_click_links_rewritten_and_an_open_pixel() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn signed_html_mail_is_not_rewritten_for_tracking() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
 
@@ -2743,7 +2768,7 @@ async fn unknown_tracking_tokens_do_not_leak_validity() {
     use tower::ServiceExt;
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
 
     let tracking: std::sync::Arc<dyn camelmailer_core::TrackingStore> =
@@ -2796,11 +2821,15 @@ async fn mock_starttls_smtp() -> MockTlsSmtp {
     let cert = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
     let key =
         rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der()).unwrap();
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let server_config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
-        .with_single_cert(vec![cert], key)
-        .unwrap();
+    let _ = camelmailer_worker::smtp_client::ring_provider().install_default();
+    let server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
+        camelmailer_worker::smtp_client::ring_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .unwrap()
+    .with_no_client_auth()
+    .with_single_cert(vec![cert], key)
+    .unwrap();
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2885,7 +2914,7 @@ async fn mock_starttls_smtp() -> MockTlsSmtp {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn outbound_delivery_upgrades_to_starttls_and_records_ssl() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_starttls_smtp().await;
 
@@ -2920,7 +2949,7 @@ async fn outbound_delivery_upgrades_to_starttls_and_records_ssl() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delivery_binds_the_ip_pool_source_address() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
 
@@ -2963,7 +2992,7 @@ async fn delivery_binds_the_ip_pool_source_address() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pool_address_family_decides_which_pool_values_are_bound() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
 
@@ -3031,7 +3060,7 @@ async fn a_server_with_an_empty_pool_still_delivers_as_before() {
     // A pool without a usable address never sends dual-stack from the host's
     // IPv6 address: it sends as before address families and delivers.
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
     let ip_pool = s.store.create_ip_pool("empty", false).await.unwrap();
@@ -3075,7 +3104,7 @@ async fn a_reverse_dns_run_that_cannot_read_the_pools_keeps_the_stored_results()
     }
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let ip_pool = s.store.create_ip_pool("main", false).await.unwrap();
     s.store
@@ -3129,7 +3158,7 @@ async fn http_sent_message_is_delivered_by_the_worker() {
     use camelmailer_core::{DomainOwner, QueuedMessage, ServerStore};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
 
@@ -3245,7 +3274,7 @@ async fn dmarc_route_messages_are_ingested_into_the_report_tables() {
     use camelmailer_core::ServerStore;
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let route = dmarc_route_setup(&s).await;
 
@@ -3314,7 +3343,7 @@ async fn unparseable_dmarc_route_messages_are_held_not_fatal() {
     use camelmailer_core::ServerStore;
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let route = dmarc_route_setup(&s).await;
 
@@ -3406,7 +3435,7 @@ async fn return_path_arf_reports_precede_bounce_correlation() {
     use camelmailer_core::{NewStream, ServerStore};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
 
@@ -3558,7 +3587,7 @@ async fn arf_reports_without_an_engine_unsubscribe_token_still_fire_message_comp
     use camelmailer_core::ServerStore;
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
     let hook = mock_http(axum::http::StatusCode::OK).await;
@@ -3663,7 +3692,7 @@ async fn feedback_loop_reports_are_counted_per_provider_and_suppress_as_the_serv
     use camelmailer_core::{FeedbackStore, ServerStore};
 
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
     // (installation default, the server's own choice, suppressed?)
@@ -3797,7 +3826,7 @@ fn lifecycle_config(urls: Vec<String>) -> camelmailer_config::Config {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lifecycle_events_are_delivered_signed_to_every_url() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let store = PgStore::new(pool.clone());
     let (first, first_seen) = start_lifecycle_receiver(200).await;
     let (second, second_seen) = start_lifecycle_receiver(204).await;
@@ -3839,7 +3868,7 @@ async fn lifecycle_events_are_delivered_signed_to_every_url() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failing_lifecycle_url_is_retried_with_backoff() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let store = PgStore::new(pool.clone());
     let (url, seen) = start_lifecycle_receiver(500).await;
     store
@@ -3866,7 +3895,7 @@ async fn a_failing_lifecycle_url_is_retried_with_backoff() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn without_lifecycle_urls_housekeeping_drops_the_outbox() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let store = PgStore::new(pool.clone());
     store
         .enqueue_lifecycle_event(&camelmailer_core::LifecycleEvent::new(
@@ -3889,10 +3918,12 @@ struct RetentionFixture {
     store: PgStore,
     org: camelmailer_core::Organization,
     server: camelmailer_core::Server,
+    /// Last, so the pool and store above are dropped before the database.
+    _db: TestDatabase,
 }
 
 async fn retention_fixture(base: &str) -> RetentionFixture {
-    let pool = test_pool(base).await;
+    let (db, pool) = test_pool(base).await;
     let store = PgStore::new(pool.clone());
     let org = store
         .create_organization(NewOrganization {
@@ -3915,6 +3946,7 @@ async fn retention_fixture(base: &str) -> RetentionFixture {
         store,
         org,
         server,
+        _db: db,
     }
 }
 
@@ -4309,7 +4341,7 @@ async fn queue_row_state(pool: &PgPool) -> Option<(Option<String>, i32)> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_keeps_a_delivery_stopped_after_its_data_locked_for_the_lease() {
     let base = require_db!();
-    let pool = test_pool_with_connections(&base, 6).await;
+    let (_db, pool) = test_pool_with_connections(&base, 6).await;
     let s = setup(pool.clone()).await;
     let smtp = paused_mock_smtp("250 Accepted").await;
     s.sink
@@ -4357,7 +4389,7 @@ async fn shutdown_keeps_a_delivery_stopped_after_its_data_locked_for_the_lease()
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_keeps_a_row_whose_recording_failed_after_the_250() {
     let base = require_db!();
-    let pool = test_pool_with_connections(&base, 6).await;
+    let (_db, pool) = test_pool_with_connections(&base, 6).await;
     let s = setup(pool.clone()).await;
     let smtp = mock_smtp("250 Accepted").await;
     s.sink
@@ -4418,7 +4450,7 @@ async fn shutdown_keeps_a_row_whose_recording_failed_after_the_250() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_starts_no_webhook_after_the_running_delivery() {
     let base = require_db!();
-    let pool = test_pool_with_connections(&base, 6).await;
+    let (_db, pool) = test_pool_with_connections(&base, 6).await;
     let s = setup(pool.clone()).await;
     let smtp = paused_mock_smtp("250 Accepted").await;
     let hook = mock_http(axum::http::StatusCode::OK).await;
@@ -4552,7 +4584,7 @@ async fn slow_greeting_mock_smtp(delay: std::time::Duration) -> MockSmtp {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_running_worker_delivers_past_a_dead_first_endpoint_to_a_slow_greeting() {
     let base = require_db!();
-    let pool = test_pool_with_connections(&base, 6).await;
+    let (_db, pool) = test_pool_with_connections(&base, 6).await;
     let s = setup(pool.clone()).await;
     let dead_port = {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -4615,7 +4647,7 @@ async fn the_running_worker_delivers_past_a_dead_first_endpoint_to_a_slow_greeti
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn shutdown_lets_a_delivery_finish_within_the_grace_period() {
     let base = require_db!();
-    let pool = test_pool_with_connections(&base, 6).await;
+    let (_db, pool) = test_pool_with_connections(&base, 6).await;
     let s = setup(pool.clone()).await;
     let smtp = paused_mock_smtp("250 Accepted").await;
     let message_id = s
@@ -4652,7 +4684,7 @@ async fn shutdown_lets_a_delivery_finish_within_the_grace_period() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_heartbeat_keeps_a_long_delivery_from_being_taken_over() {
     let base = require_db!();
-    let pool = test_pool_with_connections(&base, 6).await;
+    let (_db, pool) = test_pool_with_connections(&base, 6).await;
     let s = setup(pool.clone()).await;
     let smtp = paused_mock_smtp("250 Accepted").await;
     s.sink
@@ -4732,7 +4764,7 @@ async fn pool_with(s: &Setup, addresses: &[(&str, i32)]) -> camelmailer_core::Id
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_host_aware_worker_sends_from_the_pool_address_its_host_holds() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
     // 192.0.2.1 (TEST-NET-1) is never local; it has the better priority, so
@@ -4765,7 +4797,7 @@ async fn a_host_aware_worker_sends_from_the_pool_address_its_host_holds() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pool_without_a_local_address_is_left_to_other_hosts_without_an_attempt() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool.clone()).await;
     let smtp = mock_smtp("250 Accepted").await;
     let pool_id = pool_with(&s, &[("192.0.2.1", 1)]).await;
@@ -4818,7 +4850,7 @@ async fn a_pool_without_a_local_address_is_left_to_other_hosts_without_an_attemp
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_row_whose_server_moved_to_another_pool_is_still_delivered() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool.clone()).await;
     let smtp = mock_smtp("250 Accepted").await;
     // Queued while the server sent from a pool no host holds ...
@@ -4845,7 +4877,7 @@ async fn a_row_whose_server_moved_to_another_pool_is_still_delivered() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_row_of_a_deleted_pool_is_still_delivered() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool.clone()).await;
     let smtp = mock_smtp("250 Accepted").await;
     let gone = pool_with(&s, &[("192.0.2.1", 1)]).await;
@@ -4870,7 +4902,7 @@ async fn a_row_of_a_deleted_pool_is_still_delivered() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_pool_that_cannot_be_read_hands_the_row_back_unlocked() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool.clone()).await;
     let smtp = mock_smtp("250 Accepted").await;
     pool_with(&s, &[("127.0.0.1", 1)]).await;
@@ -4911,7 +4943,7 @@ async fn a_pool_that_cannot_be_read_hands_the_row_back_unlocked() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn listed_source_addresses_replace_discovery() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool.clone()).await;
     let smtp = mock_smtp("250 Accepted").await;
     pool_with(&s, &[("127.0.0.1", 1)]).await;
@@ -4940,7 +4972,7 @@ async fn listed_source_addresses_replace_discovery() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn enqueue_records_the_pool_and_the_queue_filters_by_it() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool.clone()).await;
     let pool_id = pool_with(&s, &[("192.0.2.1", 1)]).await;
     s.sink
@@ -5000,7 +5032,7 @@ async fn refused_port() -> u16 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_host_aware_worker_still_delivers_past_a_dead_first_address_to_a_slow_receiver() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
     let slow = slow_greeting_front(smtp.port, std::time::Duration::from_secs(2)).await;
@@ -5036,7 +5068,7 @@ async fn a_host_aware_worker_still_delivers_past_a_dead_first_address_to_a_slow_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ehlo_uses_the_pool_addresses_hostname_when_asked_to() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     // pool_with names 127.0.0.1 "host-127.0.0.1.example".
     pool_with(&s, &[("127.0.0.1", 1)]).await;
@@ -5066,7 +5098,7 @@ async fn ehlo_uses_the_pool_addresses_hostname_when_asked_to() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ehlo_falls_back_without_a_pool_address() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
     s.sink
@@ -5092,7 +5124,7 @@ async fn ehlo_falls_back_without_a_pool_address() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_host_aware_worker_greets_with_the_hostname_of_the_address_it_chose() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
     // 192.0.2.1 has the better priority but is not on this host; the
@@ -5130,7 +5162,7 @@ async fn a_host_aware_worker_greets_with_the_hostname_of_the_address_it_chose() 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_invalid_pool_hostname_never_reaches_the_wire() {
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool.clone()).await;
     pool_with(&s, &[("127.0.0.1", 1)]).await;
 
@@ -5185,7 +5217,7 @@ async fn an_invalid_pool_hostname_never_reaches_the_wire() {
 async fn a_result_for_a_row_another_worker_took_over_is_not_recorded() {
     for final_reply in ["250 Accepted", "451 Try later", "550 No such user"] {
         let base = require_db!();
-        let pool = test_pool_with_connections(&base, 6).await;
+        let (_db, pool) = test_pool_with_connections(&base, 6).await;
         let s = setup(pool.clone()).await;
         let smtp = paused_mock_smtp(final_reply).await;
         let message_id = s
@@ -5254,7 +5286,7 @@ async fn a_result_for_a_row_the_worker_still_holds_is_recorded_as_before() {
         ("550 No such user", "HardFail", false),
     ] {
         let base = require_db!();
-        let pool = test_pool_with_connections(&base, 6).await;
+        let (_db, pool) = test_pool_with_connections(&base, 6).await;
         let s = setup(pool.clone()).await;
         let smtp = mock_smtp(final_reply).await;
         let message_id = s
@@ -5377,7 +5409,7 @@ async fn shutdown_releases_a_delivery_stopped_before_data_and_keeps_one_after() 
         ("DATA", false),
     ] {
         let base = require_db!();
-        let pool = test_pool_with_connections(&base, 6).await;
+        let (_db, pool) = test_pool_with_connections(&base, 6).await;
         let s = setup(pool.clone()).await;
         let (port, received, ready) = stalling_mock_smtp(stall_at).await;
         s.sink
@@ -5540,7 +5572,7 @@ async fn outbound_results_are_counted_per_address_and_provider() {
         ("550 5.1.1 No such user", 0, 0, 1, 0),
     ] {
         let base = require_db!();
-        let pool = test_pool(&base).await;
+        let (_db, pool) = test_pool(&base).await;
         let s = setup(pool).await;
         let smtp = mock_smtp(reply).await;
         let ip_pool = s.store.create_ip_pool("pool", true).await.unwrap();
@@ -5595,7 +5627,7 @@ async fn outbound_results_are_counted_per_address_and_provider() {
 async fn a_delivery_without_a_pool_counts_under_the_default_source() {
     use camelmailer_core::DeliveryStatsStore;
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
     s.sink
@@ -5645,7 +5677,7 @@ async fn warmup_pool(s: &Setup) -> camelmailer_core::IpAddress {
 async fn with_warmup_off_nothing_is_limited() {
     use camelmailer_core::WarmupStore;
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp = mock_smtp("250 Accepted").await;
     warmup_pool(&s).await;
@@ -5675,7 +5707,7 @@ async fn with_warmup_off_nothing_is_limited() {
 async fn beyond_the_warmup_allowance_a_message_waits_without_an_attempt() {
     use camelmailer_core::{WarmupMode, WarmupProfile, WarmupStore};
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool.clone()).await;
     let smtp = mock_smtp("250 Accepted").await;
     let address = warmup_pool(&s).await;
@@ -5726,7 +5758,7 @@ async fn beyond_the_warmup_allowance_a_message_waits_without_an_attempt() {
 async fn policy_refusals_brake_the_warmup_during_the_day() {
     use camelmailer_core::{WarmupMode, WarmupProfile, WarmupStatus, WarmupStore};
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let smtp =
         mock_smtp("550 5.7.1 Unfortunately, messages from [127.0.0.1] weren't sent. (S3150)").await;
@@ -5780,7 +5812,7 @@ async fn provider_feedback_brakes_the_warmup_for_that_provider() {
         WarmupState, WarmupStatus, WarmupStore,
     };
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool).await;
     let address = warmup_pool(&s).await;
     s.store
@@ -5842,7 +5874,7 @@ async fn provider_feedback_brakes_the_warmup_for_that_provider() {
 async fn while_warmup_storage_is_unreadable_a_cold_address_does_not_send() {
     use camelmailer_core::{WarmupMode, WarmupProfile, WarmupStore};
     let base = require_db!();
-    let pool = test_pool(&base).await;
+    let (_db, pool) = test_pool(&base).await;
     let s = setup(pool.clone()).await;
     let smtp = mock_smtp("250 Accepted").await;
     let address = warmup_pool(&s).await;
@@ -5913,4 +5945,159 @@ async fn while_warmup_storage_is_unreadable_a_cold_address_does_not_send() {
     ));
     let log = s.store.warmup_log(Some(address.id), 10).await.unwrap();
     assert!(log.iter().any(|e| e.decision == "storage"), "{log:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn development_mode_servers_hold_outgoing_mail() {
+    use camelmailer_core::ServerStore;
+
+    let base = require_db!();
+    let (_db, pool) = test_pool(&base).await;
+    let s = setup(pool).await;
+    let smtp = mock_smtp("250 Accepted").await;
+    let hook = mock_http(axum::http::StatusCode::OK).await;
+    s.store
+        .create_webhook(NewWebhook::all(s.server.id, "hook", &hook.url, false))
+        .await
+        .unwrap();
+    let mut server = s.server.clone();
+    server.mode = ServerMode::Development;
+    s.store.update_server(server).await.unwrap();
+
+    let id = s
+        .sink
+        .insert_message(&outgoing_message(s.server.id, "user@dest.example"))
+        .await
+        .unwrap();
+
+    let worker = Worker::new(&worker_config(smtp.port), s.store.clone());
+    assert_eq!(
+        worker.process_next().await.unwrap().unwrap(),
+        ProcessOutcome::Held
+    );
+    // the queue row is done and nothing went out over SMTP
+    assert_eq!(s.queue.queue_size().await.unwrap(), 0);
+    assert!(smtp.received.lock().unwrap().is_empty());
+
+    let record = ServerStore::message(&s.store, s.server.id, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, "Held");
+    let deliveries = ServerStore::deliveries(&s.store, s.server.id, id)
+        .await
+        .unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].status, "Held");
+    assert_eq!(
+        deliveries[0].details.as_deref(),
+        Some(camelmailer_worker::DEVELOPMENT_MODE_HOLD_DETAILS)
+    );
+
+    worker.drain_webhooks().await.unwrap();
+    let hooks = hook.requests.lock().unwrap().clone();
+    assert_eq!(hooks.len(), 1);
+    assert_eq!(hooks[0]["event"], "MessageHeld");
+    assert_eq!(
+        hooks[0]["payload"]["details"],
+        camelmailer_worker::DEVELOPMENT_MODE_HOLD_DETAILS
+    );
+    assert_eq!(hooks[0]["payload"]["message"]["id"], id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retrying_on_a_development_mode_server_holds_again() {
+    use camelmailer_core::{OutboundRetry, ServerStore};
+
+    let base = require_db!();
+    let (_db, pool) = test_pool(&base).await;
+    let s = setup(pool).await;
+    let smtp = mock_smtp("550 No such user").await;
+
+    // Fails while the server is Live ...
+    let id = s
+        .sink
+        .insert_message(&outgoing_message(s.server.id, "user@dest.example"))
+        .await
+        .unwrap();
+    let worker = Worker::new(&worker_config(smtp.port), s.store.clone());
+    assert!(matches!(
+        worker.process_next().await.unwrap().unwrap(),
+        ProcessOutcome::Failed { .. }
+    ));
+    let sent_lines = smtp.received.lock().unwrap().len();
+    assert!(sent_lines > 0);
+
+    // ... then the server switches to Development and the message is retried.
+    let mut server = s.server.clone();
+    server.mode = ServerMode::Development;
+    s.store.update_server(server).await.unwrap();
+    assert!(matches!(
+        ServerStore::retry_outbound_message(&s.store, s.server.id, id)
+            .await
+            .unwrap(),
+        OutboundRetry::Requeued(_)
+    ));
+    assert_eq!(s.queue.queue_size().await.unwrap(), 1);
+
+    assert_eq!(
+        worker.process_next().await.unwrap().unwrap(),
+        ProcessOutcome::Held
+    );
+    assert_eq!(s.queue.queue_size().await.unwrap(), 0);
+    // the retry made no new SMTP conversation
+    assert_eq!(smtp.received.lock().unwrap().len(), sent_lines);
+    let record = ServerStore::message(&s.store, s.server.id, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, "Held");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_released_message_is_delivered_on_a_development_mode_server() {
+    let base = require_db!();
+    let (_db, pool) = test_pool(&base).await;
+    let s = setup(pool).await;
+    let smtp = mock_smtp("250 Accepted").await;
+    let mut server = s.server.clone();
+    server.mode = ServerMode::Development;
+    s.store.update_server(server).await.unwrap();
+
+    let id = s
+        .sink
+        .insert_message(&outgoing_message(s.server.id, "user@dest.example"))
+        .await
+        .unwrap();
+    let worker = Worker::new(&worker_config(smtp.port), s.store.clone());
+    assert_eq!(
+        worker.process_next().await.unwrap().unwrap(),
+        ProcessOutcome::Held
+    );
+
+    // A person releases it: the Development-mode hold is skipped, as in Postal.
+    let released = camelmailer_core::ServerStore::release_held_message(&s.store, s.server.id, id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        released,
+        camelmailer_core::OutboundRelease::Released(_)
+    ));
+    let outcome = worker.process_next().await.unwrap().unwrap();
+    assert!(
+        matches!(outcome, ProcessOutcome::Delivered { .. }),
+        "{outcome:?}"
+    );
+    let seen = smtp.received.lock().unwrap().clone();
+    assert!(seen.iter().any(|l| l == "RCPT TO:<user@dest.example>"));
+
+    // The next message of the Development server is held again.
+    s.sink
+        .insert_message(&outgoing_message(s.server.id, "user@dest.example"))
+        .await
+        .unwrap();
+    assert_eq!(
+        worker.process_next().await.unwrap().unwrap(),
+        ProcessOutcome::Held
+    );
 }
