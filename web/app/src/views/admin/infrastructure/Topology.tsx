@@ -4,9 +4,14 @@
 // in which role and version, when each was last heard from, and which
 // worker holds which queue leases; the addresses the installation receives
 // and sends on. Reads GET /api/v2/admin/cluster.
+//
+// Live entries show by default; stale and stopped ones (every replaced
+// container leaves one behind) sit behind the Status filter. Hosts that only
+// know private addresses or carry a container id as name get a hint with the
+// setting to configure.
 
 import { useQuery } from "@tanstack/react-query"
-import { TriangleAlertIcon } from "lucide-react"
+import { InfoIcon, TriangleAlertIcon } from "lucide-react"
 import { EmptyState, PageHeader } from "@/components/shared"
 import { Page } from "@/components/page"
 import { StatusPill } from "@/components/status-pill"
@@ -15,6 +20,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { DataTable, type DataTableColumn } from "@/components/ui/data-table"
 import { relativeTime } from "@/lib/api-p1"
 import {
+  hiddenCount,
   hostRows,
   infrastructureApi,
   shortDuration,
@@ -43,7 +49,17 @@ const hostColumns: DataTableColumn<HostRow>[] = [
     id: "node_name",
     header: "Host",
     accessorFn: (r) => r.node_name,
-    cell: ({ row }) => <span className="block truncate font-semibold">{row.original.node_name}</span>,
+    cell: ({ row }) => (
+      <div className="min-w-0">
+        <span className="block truncate font-semibold">{row.original.node_name}</span>
+        {row.original.hints.map((hint) => (
+          <p key={hint.code} className="mt-1 flex max-w-md items-start gap-1 text-xs whitespace-normal text-amber-700 dark:text-amber-400">
+            <InfoIcon className="mt-0.5 size-3 shrink-0" />
+            {hint.message}
+          </p>
+        ))}
+      </div>
+    ),
   },
   {
     id: "roles",
@@ -71,11 +87,17 @@ const hostColumns: DataTableColumn<HostRow>[] = [
     id: "public_addresses",
     header: "Public addresses",
     accessorFn: (r) => r.public_addresses.join(", "),
-    cell: ({ row }) => (
-      <span className="font-mono text-xs text-muted-foreground">
-        {row.original.public_addresses.join(", ") || "—"}
-      </span>
-    ),
+    cell: ({ row }) =>
+      row.original.public_addresses.length > 0 ? (
+        <span className="font-mono text-xs text-muted-foreground">{row.original.public_addresses.join(", ")}</span>
+      ) : row.original.detected_addresses.length > 0 ? (
+        <span className="font-mono text-xs text-muted-foreground">
+          {row.original.detected_addresses.join(", ")}{" "}
+          <span className="font-sans">(detected)</span>
+        </span>
+      ) : (
+        <span className="text-muted-foreground">—</span>
+      ),
   },
   {
     id: "leases",
@@ -160,6 +182,17 @@ const processColumns: DataTableColumn<ClusterNode>[] = [
   },
 ]
 
+const STATUS_OPTIONS = [
+  { label: "Live", value: "live" },
+  { label: "Stale", value: "stale" },
+  { label: "Stopped", value: "stopped" },
+]
+
+/** "3 hosts are stale or stopped. …", true whichever filter is chosen. */
+function hiddenNote(count: number, one: string, many: string): string {
+  return `${count} ${count === 1 ? `${one} is` : `${many} are`} stale or stopped and ${count === 1 ? "shows" : "show"} only with the Status filter set to All, Stale or Stopped. Stopped entries are removed after 24 hours, stale ones after 7 days.`
+}
+
 export default function Topology() {
   const cluster = useQuery({
     queryKey: ["admin", "cluster"],
@@ -168,6 +201,8 @@ export default function Topology() {
   })
   const data = cluster.data
   const hosts = data ? hostRows(data.nodes) : []
+  const hiddenHosts = hiddenCount(hosts)
+  const hiddenProcesses = hiddenCount(data?.nodes ?? [])
 
   return (
     <Page
@@ -224,15 +259,17 @@ export default function Topology() {
               {
                 columnId: "status",
                 label: "Status",
-                options: [
-                  { label: "Live", value: "live" },
-                  { label: "Stale", value: "stale" },
-                  { label: "Stopped", value: "stopped" },
-                ],
+                options: STATUS_OPTIONS,
+                defaultValue: "live",
               },
             ]}
-            emptyText="No process has registered yet. Every web, SMTP and worker process registers when it starts."
+            emptyText="No live host. Every web, SMTP and worker process registers when it starts; choose All in the Status filter to see earlier ones."
           />
+          {hiddenHosts > 0 && (
+            <p className="text-sm text-muted-foreground">
+              {hiddenNote(hiddenHosts, "host", "hosts")}
+            </p>
+          )}
         </section>
 
         <section className="flex flex-col gap-3">
@@ -244,6 +281,12 @@ export default function Topology() {
             searchKeys={["instance_id", "node_name"]}
             filters={[
               {
+                columnId: "status",
+                label: "Status",
+                options: STATUS_OPTIONS,
+                defaultValue: "live",
+              },
+              {
                 columnId: "role",
                 label: "Role",
                 options: [
@@ -253,8 +296,13 @@ export default function Topology() {
                 ],
               },
             ]}
-            emptyText="No process has registered yet."
+            emptyText="No live process."
           />
+          {hiddenProcesses > 0 && (
+            <p className="text-sm text-muted-foreground">
+              {hiddenNote(hiddenProcesses, "process", "processes")}
+            </p>
+          )}
           {data && data.unregistered_leases.length > 0 && (
             <p className="text-sm text-muted-foreground">
               {data.unregistered_leases.reduce((sum, l) => sum + l.queued_messages, 0)} queued

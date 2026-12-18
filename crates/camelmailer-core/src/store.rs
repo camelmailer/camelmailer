@@ -813,6 +813,15 @@ impl MemoryStore {
         }
     }
 
+    /// Empty a stored message's content, as data retention does (test
+    /// seeding).
+    pub fn purge_message_content(&self, message_id: i64) {
+        let mut inner = self.inner.write().unwrap();
+        if let Some(message) = inner.messages.iter_mut().find(|m| m.id == message_id) {
+            message.raw_message.clear();
+        }
+    }
+
     /// Set a message's bounce category (the in-memory analogue of the
     /// worker persisting the classification on a terminal failure).
     pub fn set_bounce_category(&self, message_id: i64, category: crate::bounce::BounceCategory) {
@@ -876,6 +885,12 @@ impl MemoryStore {
             .filter(|m| filter.stream_id.is_none_or(|s| m.stream_id == Some(s)))
             .filter(|m| filter.campaign_id.is_none_or(|c| m.campaign_id == Some(c)))
             .filter(|m| {
+                filter
+                    .rcpt_to
+                    .as_deref()
+                    .is_none_or(|r| m.rcpt_to.eq_ignore_ascii_case(r))
+            })
+            .filter(|m| {
                 query.as_deref().is_none_or(|q| {
                     m.subject
                         .as_deref()
@@ -887,6 +902,120 @@ impl MemoryStore {
             .collect();
         matched.sort_by_key(|m| std::cmp::Reverse(m.id));
         matched
+    }
+
+    /// Distinct outgoing recipients over a window (test read model, the
+    /// analogue of the single Postgres aggregate in `camelmailer-db`).
+    pub fn recipients_for(
+        &self,
+        server_id: Id,
+        filter: &crate::server_store::RecipientFilter,
+    ) -> crate::server_store::RecipientPage {
+        use crate::server_store::{RecipientPage, RecipientSort, RecipientSummary};
+        use std::collections::HashMap;
+        let inner = self.inner.read().unwrap();
+        let query = filter.query.as_deref().map(str::to_lowercase);
+        let address = filter.address.as_deref().map(str::to_lowercase);
+        let mut groups: HashMap<String, RecipientSummary> = HashMap::new();
+        let mut message_owner: HashMap<i64, String> = HashMap::new();
+        // (created_at, id) of each group's latest message
+        let mut latest: HashMap<String, (chrono::DateTime<chrono::Utc>, i64)> = HashMap::new();
+        for m in inner.messages.iter().filter(|m| {
+            m.server_id == server_id
+                && m.scope == "outgoing"
+                && m.created_at >= filter.from
+                && m.created_at <= filter.to
+        }) {
+            let key = m.rcpt_to.to_lowercase();
+            if query.as_deref().is_some_and(|q| !key.contains(q)) {
+                continue;
+            }
+            if address.as_deref().is_some_and(|a| key != a) {
+                continue;
+            }
+            message_owner.insert(m.id, key.clone());
+            let entry = groups
+                .entry(key.clone())
+                .or_insert_with(|| RecipientSummary {
+                    address: m.rcpt_to.clone(),
+                    messages: 0,
+                    sent: 0,
+                    pending: 0,
+                    held: 0,
+                    soft_fail: 0,
+                    hard_fail: 0,
+                    bounced: 0,
+                    opens: 0,
+                    clicks: 0,
+                    first_message_at: m.created_at,
+                    last_message_at: m.created_at,
+                    latest_status: m.status.clone(),
+                    latest_message_id: m.id,
+                });
+            entry.messages += 1;
+            match m.status.as_str() {
+                "Sent" => entry.sent += 1,
+                "Pending" => entry.pending += 1,
+                "Held" => entry.held += 1,
+                "SoftFail" => entry.soft_fail += 1,
+                "HardFail" => entry.hard_fail += 1,
+                "Bounced" => entry.bounced += 1,
+                _ => {}
+            }
+            entry.first_message_at = entry.first_message_at.min(m.created_at);
+            let newest = latest.entry(key).or_insert((m.created_at, m.id));
+            if (m.created_at, m.id) >= *newest {
+                *newest = (m.created_at, m.id);
+                entry.last_message_at = m.created_at;
+                entry.latest_status = m.status.clone();
+                entry.latest_message_id = m.id;
+                entry.address = m.rcpt_to.clone();
+            }
+        }
+        for (message_id, _) in &inner.message_opens {
+            if let Some(entry) = message_owner
+                .get(message_id)
+                .and_then(|k| groups.get_mut(k))
+            {
+                entry.opens += 1;
+            }
+        }
+        for (message_id, _) in &inner.message_clicks {
+            if let Some(entry) = message_owner
+                .get(message_id)
+                .and_then(|k| groups.get_mut(k))
+            {
+                entry.clicks += 1;
+            }
+        }
+        let mut rows: Vec<RecipientSummary> = groups
+            .into_values()
+            .filter(|r| {
+                filter
+                    .status
+                    .as_deref()
+                    .is_none_or(|s| r.latest_status == s)
+            })
+            .collect();
+        rows.sort_by(|a, b| {
+            let primary = match filter.sort {
+                RecipientSort::LastActivity => b.last_message_at.cmp(&a.last_message_at),
+                RecipientSort::Messages => b.messages.cmp(&a.messages),
+            };
+            primary.then_with(|| a.address.to_lowercase().cmp(&b.address.to_lowercase()))
+        });
+        let total = rows.len() as i64;
+        let total_messages = rows.iter().map(|r| r.messages).sum();
+        let recipients = rows
+            .into_iter()
+            .skip(filter.offset as usize)
+            .take(filter.limit as usize)
+            .collect();
+        RecipientPage {
+            recipients,
+            total,
+            total_messages,
+        }
     }
 
     /// One message by id, scoped to the server (test read model).
@@ -1389,6 +1518,103 @@ impl MemoryStore {
         message.status = "Pending".into();
         message.held = false;
         OutboundRetry::Requeued(Box::new(message.clone()))
+    }
+
+    /// Release a held outgoing message (test read model; `Pending` outgoing
+    /// messages stand in for the queue, which here has no manual flag).
+    /// Mirrors `PgMessageSink::release_held`.
+    pub fn release_held(
+        &self,
+        server_id: Id,
+        message_id: i64,
+    ) -> crate::server_store::OutboundRelease {
+        use crate::server_store::OutboundRelease;
+        let mut inner = self.inner.write().unwrap();
+        let Some(message) = inner
+            .messages
+            .iter_mut()
+            .find(|m| m.id == message_id && m.server_id == server_id)
+        else {
+            return OutboundRelease::NotFound;
+        };
+        if message.scope != "outgoing" {
+            return OutboundRelease::Incoming;
+        }
+        if message.status != "Held" {
+            return OutboundRelease::NotHeld {
+                status: message.status.clone(),
+            };
+        }
+        if message.raw_message.is_empty() {
+            return OutboundRelease::ContentPurged;
+        }
+        message.status = "Pending".into();
+        message.held = false;
+        OutboundRelease::Released(Box::new(message.clone()))
+    }
+
+    /// Delete a held outgoing message with its deliveries, opens, clicks and
+    /// share links (test read model). Mirrors `PgMessageSink::delete_held`.
+    pub fn delete_held(&self, server_id: Id, message_id: i64) -> crate::server_store::HeldDeletion {
+        use crate::server_store::HeldDeletion;
+        let mut inner = self.inner.write().unwrap();
+        let Some(message) = inner
+            .messages
+            .iter()
+            .find(|m| m.id == message_id && m.server_id == server_id)
+        else {
+            return HeldDeletion::NotFound;
+        };
+        if message.scope != "outgoing" {
+            return HeldDeletion::Incoming;
+        }
+        if message.status != "Held" {
+            return HeldDeletion::NotHeld {
+                status: message.status.clone(),
+            };
+        }
+        inner
+            .messages
+            .retain(|m| !(m.id == message_id && m.server_id == server_id));
+        inner.message_deliveries.retain(|(id, _)| *id != message_id);
+        inner.message_opens.retain(|(id, _)| *id != message_id);
+        inner.message_clicks.retain(|(id, _)| *id != message_id);
+        inner
+            .message_shares
+            .retain(|share| !(share.message_id == message_id && share.server_id == server_id));
+        inner.message_campaigns.remove(&message_id);
+        for other in inner.messages.iter_mut() {
+            if other.server_id == server_id && other.bounce_for_id == Some(message_id) {
+                other.bounce_for_id = None;
+            }
+        }
+        HeldDeletion::Deleted
+    }
+
+    /// Ids of a server's outgoing messages with `status` above `after_id`,
+    /// ascending, at most `limit` (test read model).
+    pub fn outgoing_ids_with_status(
+        &self,
+        server_id: Id,
+        status: &str,
+        after_id: i64,
+        limit: i64,
+    ) -> Vec<i64> {
+        let inner = self.inner.read().unwrap();
+        let mut ids: Vec<i64> = inner
+            .messages
+            .iter()
+            .filter(|m| {
+                m.server_id == server_id
+                    && m.scope == "outgoing"
+                    && m.status == status
+                    && m.id > after_id
+            })
+            .map(|m| m.id)
+            .collect();
+        ids.sort_unstable();
+        ids.truncate(limit.max(0) as usize);
+        ids
     }
 
     /// One of a server's streams by permalink.

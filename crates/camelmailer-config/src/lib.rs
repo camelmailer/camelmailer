@@ -1015,6 +1015,10 @@ impl Cluster {
 
     fn with_overrides(&self, var: impl Fn(&str) -> Option<String>) -> Result<Self, ConfigError> {
         let mut cluster = self.clone();
+        // An empty variable counts as unset, so a compose file can pass both
+        // through (`${CAMELMAILER_NODE_NAME:-}`) without clearing the
+        // values of the config file.
+        let var = |name: &str| var(name).filter(|value| !value.trim().is_empty());
         if let Some(value) = var("CAMELMAILER_NODE_NAME") {
             cluster.node_name = value.trim().to_string();
         }
@@ -3254,6 +3258,17 @@ smtp_server:
         );
         let bad = |name: &str| (name == "CAMELMAILER_PUBLIC_ADDRESSES").then(|| "nope".to_string());
         assert!(Cluster::default().with_overrides(bad).is_err());
+
+        // Empty variables keep the file values.
+        let file = Cluster {
+            node_name: "mail-1".into(),
+            public_addresses: vec!["49.13.35.233".into()],
+            ..Cluster::default()
+        };
+        let empty = |_: &str| Some(" ".to_string());
+        let kept = file.with_overrides(empty).unwrap();
+        assert_eq!(kept.node_name, "mail-1");
+        assert_eq!(kept.public_addresses, vec!["49.13.35.233"]);
     }
 
     #[test]
