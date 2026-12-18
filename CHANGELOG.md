@@ -15,6 +15,8 @@ integration tests) is green.
 
 ## [Unreleased]
 
+## [0.19.0] - 2026-12-18
+
 ### Changed
 
 - **TLS uses the aws-lc-rs crypto provider.** The SMTP server (STARTTLS
@@ -23,6 +25,7 @@ integration tests) is green.
   rustls deprecated its *ring* provider because *ring* has no post-quantum
   algorithms, and rustls 0.24 removes it. *ring* is no longer in the
   dependency tree.
+
 - **Building from source needs a C compiler.** aws-lc-rs compiles AWS-LC
   from C. On x86_64 and aarch64 Linux and on macOS a C compiler is enough
   (`build-essential` on Debian and Ubuntu); other targets also need CMake.
@@ -30,12 +33,19 @@ integration tests) is green.
   now uses the same Debian release as the runtime image (bookworm), and the
   .deb packages are built on Ubuntu 22.04 so they still install on Debian 12
   and Ubuntu 22.04.
-- **Outgoing HTTPS trusts the system certificate store.** reqwest 0.13
+
+- **Behaviour change: outgoing HTTPS trusts the system certificate store.** reqwest 0.13
   verifies webhook, SSO and captcha endpoints against the operating
   system's trust store (`ca-certificates` on Linux) instead of a built-in
   copy of the Mozilla roots. A private CA added to the system store is now
   trusted. Outbound SMTP to relays still verifies against the built-in
   roots.
+
+### Fixed
+
+- Docs: the webhook payload text counts nine events, the held messages
+  section names the Development-mode hold, and the upgrade notes list
+  migration 0058 under 0.18.0.
 
 ### Security
 
@@ -44,7 +54,6 @@ integration tests) is green.
   delivery. Two Camelmailer installations, and any peer that supports it,
   agree on it. Peers without it fall back to P-384, X25519 or P-256 as
   before. See docs/configuration.md.
-### Security
 
 - **RSA signing moves to rsa 0.10.** DKIM signatures, webhook signatures
   (`X-CamelMailer-Signature`), SAML response verification and the generated

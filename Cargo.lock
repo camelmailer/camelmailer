@@ -449,7 +449,7 @@ checksum = "fc652a48c352aef3ea3aed32080501cf3ef6ed5da78602a020c991775b0aff04"
 
 [[package]]
 name = "camelmailer"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "axum",
  "camelmailer-api",
@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "camelmailer-api"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -504,7 +504,7 @@ dependencies = [
 
 [[package]]
 name = "camelmailer-config"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "idna",
  "serde",
@@ -514,7 +514,7 @@ dependencies = [
 
 [[package]]
 name = "camelmailer-core"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "argon2",
  "async-trait",
@@ -534,7 +534,7 @@ dependencies = [
 
 [[package]]
 name = "camelmailer-db"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "camelmailer-smtp"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -573,7 +573,7 @@ dependencies = [
 
 [[package]]
 name = "camelmailer-worker"
-version = "0.18.0"
+version = "0.19.0"
 dependencies = [
  "async-trait",
  "axum",

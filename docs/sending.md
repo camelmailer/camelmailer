@@ -462,7 +462,9 @@ removed answers `409 MessageContentPurged`.
 
 The worker holds an outgoing message instead of sending it when the
 recipient is on the server's suppression list (server-wide, or for the
-message's stream). A held message has status `Held` and stays held until
+message's stream), or when the server is in Development mode (shown as
+"Sandbox" in the dashboard), as in Postal. Switch the server to Live for it
+to deliver. A held message has status `Held` and stays held until
 someone releases it, cancels the hold or deletes it. Retry does not apply
 to it.
 
