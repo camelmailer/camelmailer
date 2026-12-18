@@ -5946,3 +5946,158 @@ async fn while_warmup_storage_is_unreadable_a_cold_address_does_not_send() {
     let log = s.store.warmup_log(Some(address.id), 10).await.unwrap();
     assert!(log.iter().any(|e| e.decision == "storage"), "{log:?}");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn development_mode_servers_hold_outgoing_mail() {
+    use camelmailer_core::ServerStore;
+
+    let base = require_db!();
+    let (_db, pool) = test_pool(&base).await;
+    let s = setup(pool).await;
+    let smtp = mock_smtp("250 Accepted").await;
+    let hook = mock_http(axum::http::StatusCode::OK).await;
+    s.store
+        .create_webhook(NewWebhook::all(s.server.id, "hook", &hook.url, false))
+        .await
+        .unwrap();
+    let mut server = s.server.clone();
+    server.mode = ServerMode::Development;
+    s.store.update_server(server).await.unwrap();
+
+    let id = s
+        .sink
+        .insert_message(&outgoing_message(s.server.id, "user@dest.example"))
+        .await
+        .unwrap();
+
+    let worker = Worker::new(&worker_config(smtp.port), s.store.clone());
+    assert_eq!(
+        worker.process_next().await.unwrap().unwrap(),
+        ProcessOutcome::Held
+    );
+    // the queue row is done and nothing went out over SMTP
+    assert_eq!(s.queue.queue_size().await.unwrap(), 0);
+    assert!(smtp.received.lock().unwrap().is_empty());
+
+    let record = ServerStore::message(&s.store, s.server.id, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, "Held");
+    let deliveries = ServerStore::deliveries(&s.store, s.server.id, id)
+        .await
+        .unwrap();
+    assert_eq!(deliveries.len(), 1);
+    assert_eq!(deliveries[0].status, "Held");
+    assert_eq!(
+        deliveries[0].details.as_deref(),
+        Some(camelmailer_worker::DEVELOPMENT_MODE_HOLD_DETAILS)
+    );
+
+    worker.drain_webhooks().await.unwrap();
+    let hooks = hook.requests.lock().unwrap().clone();
+    assert_eq!(hooks.len(), 1);
+    assert_eq!(hooks[0]["event"], "MessageHeld");
+    assert_eq!(
+        hooks[0]["payload"]["details"],
+        camelmailer_worker::DEVELOPMENT_MODE_HOLD_DETAILS
+    );
+    assert_eq!(hooks[0]["payload"]["message"]["id"], id);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retrying_on_a_development_mode_server_holds_again() {
+    use camelmailer_core::{OutboundRetry, ServerStore};
+
+    let base = require_db!();
+    let (_db, pool) = test_pool(&base).await;
+    let s = setup(pool).await;
+    let smtp = mock_smtp("550 No such user").await;
+
+    // Fails while the server is Live ...
+    let id = s
+        .sink
+        .insert_message(&outgoing_message(s.server.id, "user@dest.example"))
+        .await
+        .unwrap();
+    let worker = Worker::new(&worker_config(smtp.port), s.store.clone());
+    assert!(matches!(
+        worker.process_next().await.unwrap().unwrap(),
+        ProcessOutcome::Failed { .. }
+    ));
+    let sent_lines = smtp.received.lock().unwrap().len();
+    assert!(sent_lines > 0);
+
+    // ... then the server switches to Development and the message is retried.
+    let mut server = s.server.clone();
+    server.mode = ServerMode::Development;
+    s.store.update_server(server).await.unwrap();
+    assert!(matches!(
+        ServerStore::retry_outbound_message(&s.store, s.server.id, id)
+            .await
+            .unwrap(),
+        OutboundRetry::Requeued(_)
+    ));
+    assert_eq!(s.queue.queue_size().await.unwrap(), 1);
+
+    assert_eq!(
+        worker.process_next().await.unwrap().unwrap(),
+        ProcessOutcome::Held
+    );
+    assert_eq!(s.queue.queue_size().await.unwrap(), 0);
+    // the retry made no new SMTP conversation
+    assert_eq!(smtp.received.lock().unwrap().len(), sent_lines);
+    let record = ServerStore::message(&s.store, s.server.id, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.status, "Held");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_released_message_is_delivered_on_a_development_mode_server() {
+    let base = require_db!();
+    let (_db, pool) = test_pool(&base).await;
+    let s = setup(pool).await;
+    let smtp = mock_smtp("250 Accepted").await;
+    let mut server = s.server.clone();
+    server.mode = ServerMode::Development;
+    s.store.update_server(server).await.unwrap();
+
+    let id = s
+        .sink
+        .insert_message(&outgoing_message(s.server.id, "user@dest.example"))
+        .await
+        .unwrap();
+    let worker = Worker::new(&worker_config(smtp.port), s.store.clone());
+    assert_eq!(
+        worker.process_next().await.unwrap().unwrap(),
+        ProcessOutcome::Held
+    );
+
+    // A person releases it: the Development-mode hold is skipped, as in Postal.
+    let released = camelmailer_core::ServerStore::release_held_message(&s.store, s.server.id, id)
+        .await
+        .unwrap();
+    assert!(matches!(
+        released,
+        camelmailer_core::OutboundRelease::Released(_)
+    ));
+    let outcome = worker.process_next().await.unwrap().unwrap();
+    assert!(
+        matches!(outcome, ProcessOutcome::Delivered { .. }),
+        "{outcome:?}"
+    );
+    let seen = smtp.received.lock().unwrap().clone();
+    assert!(seen.iter().any(|l| l == "RCPT TO:<user@dest.example>"));
+
+    // The next message of the Development server is held again.
+    s.sink
+        .insert_message(&outgoing_message(s.server.id, "user@dest.example"))
+        .await
+        .unwrap();
+    assert_eq!(
+        worker.process_next().await.unwrap().unwrap(),
+        ProcessOutcome::Held
+    );
+}
