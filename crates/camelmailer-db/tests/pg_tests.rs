@@ -35,7 +35,7 @@ macro_rules! require_db {
 mod support {
     pub mod test_database;
 }
-use support::test_database::TestDatabase;
+use support::test_database::{now_secs, TestDatabase};
 
 /// Create a throwaway database with `max_connections` pool connections. The
 /// returned guard drops the database; keep it alive for the whole test.
