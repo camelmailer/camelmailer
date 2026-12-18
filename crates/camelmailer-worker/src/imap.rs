@@ -93,10 +93,10 @@ impl ImapClient {
             let mut roots = rustls::RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
             let config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-                crate::smtp_client::ring_provider(),
+                crate::smtp_client::tls_provider(),
             ))
             .with_safe_default_protocol_versions()
-            .expect("ring supports the default protocol versions")
+            .expect("aws-lc-rs supports the default protocol versions")
             .with_root_certificates(roots)
             .with_no_client_auth();
             let connector = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config));

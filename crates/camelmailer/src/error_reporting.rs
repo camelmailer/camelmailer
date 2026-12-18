@@ -145,11 +145,6 @@ impl Plan {
                 None
             }
             Self::Enabled { role, settings } => {
-                // The transport uses rustls without a built-in provider; the
-                // workspace uses ring everywhere (see
-                // camelmailer_smtp::server::ring_provider for the deprecation).
-                #[allow(deprecated)]
-                let _ = rustls::crypto::ring::default_provider().install_default();
                 let guard = sentry::init((settings.dsn.as_str(), client_options(&settings)));
                 sentry::configure_scope(|scope| scope.set_tag("role", role));
                 tracing::info!(

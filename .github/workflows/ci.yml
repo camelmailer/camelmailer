@@ -89,9 +89,13 @@ jobs:
         with:
           context: .
           push: false
+          load: true
           tags: camelmailer:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+      # The binary must start on the runtime image: a builder on a newer
+      # glibc than the runtime builds fine and fails only here.
+      - run: docker run --rm camelmailer:ci version
 
   # The dashboard had no CI at all: nothing here ran tsc, eslint, vitest or
   # next build, and the only place web/app was built was the *release*

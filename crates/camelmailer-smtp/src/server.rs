@@ -265,15 +265,19 @@ impl<S: AsyncRead + AsyncWrite + Unpin> LineStream<S> {
     }
 }
 
-/// The rustls crypto provider of this workspace: *ring*.
+/// The rustls crypto provider of this workspace: aws-lc-rs.
 ///
-/// rustls 0.23.48 deprecates the *ring* provider because it has no
-/// post-quantum key exchange; aws-lc-rs has one but needs CMake and a C
-/// toolchain in every build, including the musl images. Moving to it is its
-/// own change, so the deprecation is allowed here, in one place per crate.
-#[allow(deprecated)]
-pub fn ring_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
+/// Its default key exchange groups are, in this order, the hybrid
+/// post-quantum `X25519MLKEM768`, then the classical `secp384r1`, `X25519`
+/// and `secp256r1`, so a peer without post-quantum support still connects.
+/// The server does not set its own group order: rustls ranks the groups a
+/// client supports itself (post-quantum hybrids first, then P-384, then
+/// X25519 and P-256) and ignores the configured order, so an explicit list
+/// could only remove groups. A classical client that supports P-384 but
+/// sent only an X25519 key share gets a HelloRetryRequest, which every
+/// TLS 1.3 stack handles; TLS 1.2 clients have no extra round trip.
+pub fn tls_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
 }
 
 fn load_tls_acceptor(
@@ -281,7 +285,7 @@ fn load_tls_acceptor(
     private_key_path: &str,
 ) -> std::io::Result<TlsAcceptor> {
     // rustls needs a process-wide crypto provider; installing twice is fine.
-    let _ = ring_provider().install_default();
+    let _ = tls_provider().install_default();
 
     let certificates = CertificateDer::pem_file_iter(certificate_path)
         .map_err(pem_error)?
@@ -289,7 +293,7 @@ fn load_tls_acceptor(
         .map_err(pem_error)?;
     let private_key = PrivateKeyDer::from_pem_file(private_key_path).map_err(pem_error)?;
 
-    let config = rustls::ServerConfig::builder_with_provider(Arc::new(ring_provider()))
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(tls_provider()))
         .with_safe_default_protocol_versions()
         .map_err(std::io::Error::other)?
         .with_no_client_auth()

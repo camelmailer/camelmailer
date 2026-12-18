@@ -78,6 +78,15 @@ curl http://localhost:5000/health
 docker compose exec web camelmailer make-admin-api-key ops
 ```
 
+To build the binary without Docker, install Rust (`rust-toolchain.toml`
+pins the version) and a C compiler such as `gcc` or `clang`, then run
+`cargo build --release -p camelmailer`. The C compiler is needed for
+aws-lc-rs, the cryptography library behind TLS. On Debian and Ubuntu,
+`apt install build-essential` covers it. On x86_64 and aarch64 Linux
+(glibc and musl) and on macOS that is all; other targets also need CMake
+(and `bindgen`), see the [aws-lc-rs platform
+support](https://aws.github.io/aws-lc-rs/platform_support.html).
+
 Each path gives you PostgreSQL + migrations + the HTTP API (`:5000`) + SMTP
 (`:25`) + the delivery worker; the Docker paths also start the **web
 dashboard** on `:3000` (image `ghcr.io/camelmailer/camelmailer-web`, a Next.js

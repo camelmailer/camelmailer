@@ -2821,9 +2821,9 @@ async fn mock_starttls_smtp() -> MockTlsSmtp {
     let cert = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
     let key =
         rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der()).unwrap();
-    let _ = camelmailer_worker::smtp_client::ring_provider().install_default();
+    let _ = camelmailer_worker::smtp_client::tls_provider().install_default();
     let server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-        camelmailer_worker::smtp_client::ring_provider(),
+        camelmailer_worker::smtp_client::tls_provider(),
     ))
     .with_safe_default_protocol_versions()
     .unwrap()

@@ -15,6 +15,36 @@ integration tests) is green.
 
 ## [Unreleased]
 
+### Changed
+
+- **TLS uses the aws-lc-rs crypto provider.** The SMTP server (STARTTLS
+  and `smtps`), outbound delivery, the IMAP client and outgoing HTTPS
+  (webhooks, SSO, captcha, error reporting) moved from *ring* to aws-lc-rs.
+  rustls deprecated its *ring* provider because *ring* has no post-quantum
+  algorithms, and rustls 0.24 removes it. *ring* is no longer in the
+  dependency tree.
+- **Building from source needs a C compiler.** aws-lc-rs compiles AWS-LC
+  from C. On x86_64 and aarch64 Linux and on macOS a C compiler is enough
+  (`build-essential` on Debian and Ubuntu); other targets also need CMake.
+  The C code links against the build host's glibc, so the Docker builder
+  now uses the same Debian release as the runtime image (bookworm), and the
+  .deb packages are built on Ubuntu 22.04 so they still install on Debian 12
+  and Ubuntu 22.04.
+- **Outgoing HTTPS trusts the system certificate store.** reqwest 0.13
+  verifies webhook, SSO and captcha endpoints against the operating
+  system's trust store (`ca-certificates` on Linux) instead of a built-in
+  copy of the Mozilla roots. A private CA added to the system store is now
+  trusted. Outbound SMTP to relays still verifies against the built-in
+  roots.
+
+### Security
+
+- **Post-quantum key exchange.** TLS 1.3 connections now offer the hybrid
+  group `X25519MLKEM768` first, on the SMTP server and on outbound
+  delivery. Two Camelmailer installations, and any peer that supports it,
+  agree on it. Peers without it fall back to P-384, X25519 or P-256 as
+  before. See docs/configuration.md.
+
 ## [0.18.0] - 2026-12-18
 
 ### Migrations

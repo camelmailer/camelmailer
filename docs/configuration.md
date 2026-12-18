@@ -138,6 +138,23 @@ certificate). Ports must be distinct; the session behaves identically on
 every listener — on `smtps` it simply starts in the TLS state (AUTH
 available immediately, messages marked as received over TLS).
 
+**Post-quantum key exchange.** TLS uses rustls with the aws-lc-rs crypto
+provider, on the SMTP server (STARTTLS and `smtps`), for outbound delivery
+and for outgoing HTTPS (webhooks, SSO, error reporting). Both sides offer the
+hybrid group `X25519MLKEM768` first. It combines X25519 with ML-KEM-768, so a
+recorded session stays confidential even against a future quantum computer,
+and it is never weaker than X25519 alone. Peers without it still connect:
+the classical groups P-384, X25519 and P-256 remain available, and the
+outbound client sends an X25519 key share next to the hybrid one, so an older
+MTA answers without an extra round trip. As a server, rustls ranks P-384
+above X25519 for classical clients regardless of configuration. A TLS 1.3
+client that supports P-384 but sent only an X25519 key share therefore gets
+one HelloRetryRequest and finishes on P-384. Every TLS 1.3 stack handles
+that, so the group order is left at the rustls default. There is nothing to
+configure. Outgoing HTTPS verifies certificates against the operating
+system's trust store, so keep the `ca-certificates` package installed (the
+Docker image and the .deb package do).
+
 **The certificate is re-read when it changes on disk.** The server stats the
 certificate and key before each handshake and rebuilds its TLS acceptor when
 a modification time moves, so an ACME renewal reaches a running server

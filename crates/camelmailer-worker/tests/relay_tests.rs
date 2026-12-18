@@ -16,19 +16,21 @@ trait AsyncStream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> AsyncStream for T {}
 
 fn self_signed_acceptor() -> TlsAcceptor {
-    let _ = camelmailer_worker::smtp_client::ring_provider().install_default();
+    acceptor_with_provider(camelmailer_worker::smtp_client::tls_provider())
+}
+
+fn acceptor_with_provider(provider: rustls::crypto::CryptoProvider) -> TlsAcceptor {
+    let _ = camelmailer_worker::smtp_client::tls_provider().install_default();
     let certified = rcgen::generate_simple_self_signed(vec!["relay.example".into()]).unwrap();
     let cert = rustls::pki_types::CertificateDer::from(certified.cert.der().to_vec());
     let key =
         rustls::pki_types::PrivateKeyDer::try_from(certified.signing_key.serialize_der()).unwrap();
-    let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-        camelmailer_worker::smtp_client::ring_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_no_client_auth()
-    .with_single_cert(vec![cert], key)
-    .unwrap();
+    let config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(provider))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert], key)
+        .unwrap();
     TlsAcceptor::from(Arc::new(config))
 }
 
@@ -56,6 +58,18 @@ impl RelayFlavor {
 struct MockRelay {
     port: u16,
     lines: Arc<Mutex<Vec<String>>>,
+    /// The key exchange group of every TLS handshake, in order.
+    groups: Arc<Mutex<Vec<rustls::NamedGroup>>>,
+}
+
+/// Records the negotiated key exchange group of a finished handshake.
+fn record_group(
+    groups: &Mutex<Vec<rustls::NamedGroup>>,
+    tls: &tokio_rustls::server::TlsStream<impl AsyncRead + AsyncWrite + Unpin>,
+) {
+    if let Some(group) = tls.get_ref().1.negotiated_key_exchange_group() {
+        groups.lock().unwrap().push(group.name());
+    }
 }
 
 /// Read one CRLF line without over-reading (so a TLS handshake can follow).
@@ -80,26 +94,34 @@ async fn read_line(stream: &mut Box<dyn AsyncStream>, buffer: &mut Vec<u8>) -> O
 }
 
 async fn mock_relay(flavor: RelayFlavor) -> MockRelay {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let lines = Arc::new(Mutex::new(Vec::new()));
-    let captured = lines.clone();
     let acceptor = match flavor {
         RelayFlavor::PlainOnly => None,
         _ => Some(self_signed_acceptor()),
     };
+    mock_relay_with(flavor, acceptor).await
+}
+
+async fn mock_relay_with(flavor: RelayFlavor, acceptor: Option<TlsAcceptor>) -> MockRelay {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let captured = lines.clone();
+    let groups = Arc::new(Mutex::new(Vec::new()));
+    let captured_groups = groups.clone();
     tokio::spawn(async move {
         loop {
             let Ok((tcp, _)) = listener.accept().await else {
                 return;
             };
             let captured = captured.clone();
+            let captured_groups = captured_groups.clone();
             let acceptor = acceptor.clone();
             tokio::spawn(async move {
                 let mut stream: Box<dyn AsyncStream> = if flavor == RelayFlavor::Smtps {
                     let Ok(tls) = acceptor.as_ref().unwrap().accept(tcp).await else {
                         return;
                     };
+                    record_group(&captured_groups, &tls);
                     Box::new(tls)
                 } else {
                     Box::new(tcp)
@@ -135,6 +157,7 @@ async fn mock_relay(flavor: RelayFlavor) -> MockRelay {
                         let Ok(tls) = acceptor.as_ref().unwrap().accept(stream).await else {
                             return;
                         };
+                        record_group(&captured_groups, &tls);
                         stream = Box::new(tls);
                     } else if upper.starts_with("STARTTLS") && flavor == RelayFlavor::StartTlsBroken
                     {
@@ -159,7 +182,11 @@ async fn mock_relay(flavor: RelayFlavor) -> MockRelay {
             });
         }
     });
-    MockRelay { port, lines }
+    MockRelay {
+        port,
+        lines,
+        groups,
+    }
 }
 
 fn params(port: u16, security: ConnectionSecurity, auth: Option<SmtpAuth>) -> SendParams {
@@ -498,4 +525,52 @@ async fn a_slow_greeting_receiver_still_gets_the_message_under_every_family() {
             );
         }
     }
+}
+
+// The outbound client offers the hybrid post-quantum group first; a receiving
+// MTA on the same provider settles on it, over STARTTLS and implicit TLS.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delivery_negotiates_x25519mlkem768_with_a_post_quantum_mta() {
+    for (flavor, security) in [
+        (RelayFlavor::StartTls, ConnectionSecurity::RequireStartTls),
+        (RelayFlavor::Smtps, ConnectionSecurity::ImplicitTls),
+    ] {
+        let relay = mock_relay(flavor).await;
+        let outcome = send_message(&params(relay.port, security, None), MESSAGE).await;
+        assert!(
+            matches!(outcome, SendOutcome::Sent { tls: true, .. }),
+            "got {outcome:?}"
+        );
+        assert_eq!(
+            *relay.groups.lock().unwrap(),
+            vec![rustls::NamedGroup::X25519MLKEM768]
+        );
+    }
+}
+
+// An MTA without post-quantum support (classical groups only) still gets
+// encrypted delivery: the first ClientHello carries an X25519 share next to
+// the hybrid one, so no retry is needed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn delivery_falls_back_to_classical_key_exchange_for_an_older_mta() {
+    use rustls::crypto::aws_lc_rs::kx_group;
+    let classical = rustls::crypto::CryptoProvider {
+        kx_groups: vec![kx_group::X25519, kx_group::SECP256R1],
+        ..camelmailer_worker::smtp_client::tls_provider()
+    };
+    let mx = mock_relay_with(
+        RelayFlavor::StartTls,
+        Some(acceptor_with_provider(classical)),
+    )
+    .await;
+    let outcome = send_message(
+        &params(mx.port, ConnectionSecurity::Opportunistic, None),
+        MESSAGE,
+    )
+    .await;
+    assert!(
+        matches!(outcome, SendOutcome::Sent { tls: true, .. }),
+        "got {outcome:?}"
+    );
+    assert_eq!(*mx.groups.lock().unwrap(), vec![rustls::NamedGroup::X25519]);
 }

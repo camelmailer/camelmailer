@@ -173,7 +173,10 @@ OIDC single sign-on and CORS.
 
 ## Running without Docker
 
-Camelmailer is a single static-ish Rust binary; all you need is PostgreSQL:
+Camelmailer is a single static-ish Rust binary; all you need is PostgreSQL.
+Building it needs Rust and a C compiler (`build-essential` on Debian and
+Ubuntu), because the TLS library aws-lc-rs compiles C code; see the README
+for other platforms.
 
 ```bash
 cargo build --release -p camelmailer

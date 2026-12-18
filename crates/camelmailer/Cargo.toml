@@ -49,7 +49,7 @@ default = ["sentry"]
 # docs/configuration.md). Compiled in by default and inert until a DSN is set:
 # without `SENTRY_DSN` no client is created and nothing leaves the process.
 # `--no-default-features` builds a binary without the dependency at all.
-sentry = ["dep:sentry", "dep:regex", "dep:rustls"]
+sentry = ["dep:sentry", "dep:regex"]
 
 [dependencies]
 axum = { workspace = true }
@@ -64,7 +64,6 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
 regex = { workspace = true, optional = true }
-rustls = { workspace = true, optional = true }
 sentry = { workspace = true, optional = true }
 
 [dev-dependencies]
