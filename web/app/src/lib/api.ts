@@ -7,6 +7,8 @@
 // Auth: user sessions send `Authorization: Bearer <token>`; the messaging
 // endpoints of a mail server send `X-Server-API-Key` instead.
 
+import type { BulkMessagesRequest, BulkMessagesResponse } from "@/lib/message-bulk"
+
 const BASE_URL: string = process.env.NEXT_PUBLIC_API_URL ?? ""
 
 const TOKEN_KEY = "camelmailer.session_token"
@@ -1365,6 +1367,20 @@ export function serverApi(key: string) {
     // Send an outgoing message again now (Pending / SoftFail / HardFail).
     retry: (id: number) =>
       api.post<{ message: Message; requeued: boolean }>(`/api/v2/server/messages/${id}/retry`, {}, h),
+    // Send a held outgoing message after all; the check that held it is
+    // skipped for this release.
+    release: (id: number) =>
+      api.post<{ message: Message; released: boolean }>(
+        `/api/v2/server/messages/${id}/release`,
+        {},
+        h,
+      ),
+    // Delete a held outgoing message with everything recorded for it.
+    deleteHeld: (id: number) =>
+      api.delete<{ id: number; deleted: boolean }>(`/api/v2/server/messages/${id}`, h),
+    // Retry, release or delete many messages, by ids or by status filter.
+    bulk: (body: BulkMessagesRequest) =>
+      api.post<BulkMessagesResponse>("/api/v2/server/messages/bulk", body, h),
     // inbound queue management — the endpoint returns the rows under the
     // "inbound" key (not "messages"), matching the server API contract.
     inbound: (params = "") =>
