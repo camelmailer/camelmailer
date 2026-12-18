@@ -222,17 +222,17 @@ fn recording_tls_connector() -> (
     tokio_rustls::TlsConnector,
     Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
 ) {
-    let provider = camelmailer_smtp::server::ring_provider();
+    let provider = camelmailer_smtp::server::tls_provider();
     let _ = provider.clone().install_default();
     let presented = Arc::new(std::sync::Mutex::new(Vec::new()));
     let client_config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        camelmailer_smtp::server::ring_provider(),
+        camelmailer_smtp::server::tls_provider(),
     ))
     .with_safe_default_protocol_versions()
-    .expect("ring supports the default protocol versions")
+    .expect("aws-lc-rs supports the default protocol versions")
     .dangerous()
     .with_custom_certificate_verifier(Arc::new(AcceptAnyCert {
-        provider: camelmailer_smtp::server::ring_provider(),
+        provider: camelmailer_smtp::server::tls_provider(),
         presented: presented.clone(),
     }))
     .with_no_client_auth();
@@ -795,4 +795,130 @@ async fn smtp_behind_a_proxy_answers_proxy_unknown_with_the_banner() {
         .await
         .starts_with("220 postal.example.com ESMTP Camelmailer/"));
     assert_eq!(client.command("QUIT").await, vec!["221 Closing Connection"]);
+}
+
+/// A connector with the workspace provider narrowed to `groups` (and, when
+/// given, to `versions`), standing in for a peer with an older TLS stack.
+fn connector_with_groups(
+    groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
+    versions: Option<&[&'static rustls::SupportedProtocolVersion]>,
+) -> tokio_rustls::TlsConnector {
+    let provider = rustls::crypto::CryptoProvider {
+        kx_groups: groups.to_vec(),
+        ..camelmailer_smtp::server::tls_provider()
+    };
+    let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider.clone()));
+    let builder = match versions {
+        Some(versions) => builder.with_protocol_versions(versions),
+        None => builder.with_safe_default_protocol_versions(),
+    }
+    .expect("aws-lc-rs supports these protocol versions");
+    let config = builder
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(AcceptAnyCert {
+            provider,
+            presented: Arc::default(),
+        }))
+        .with_no_client_auth();
+    tokio_rustls::TlsConnector::from(Arc::new(config))
+}
+
+/// Runs EHLO and STARTTLS against a fresh server, then the handshake with
+/// `connector`, and returns the negotiated key exchange group and protocol
+/// version. The session is checked to work afterwards.
+async fn starttls_handshake(
+    connector: tokio_rustls::TlsConnector,
+) -> (rustls::NamedGroup, rustls::ProtocolVersion) {
+    let fixtures = Fixtures::new();
+    let port = start_server(&fixtures, Arc::new(MemorySink::new())).await;
+    let stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut client = SmtpTestClient::new(stream);
+    client.read_line().await;
+    client.command("EHLO client.example").await;
+    assert_eq!(
+        client.command("STARTTLS").await,
+        vec!["220 Ready to start TLS"]
+    );
+    let server_name = rustls::pki_types::ServerName::try_from("postal.example.com").unwrap();
+    let tls = connector
+        .connect(server_name, client.into_inner())
+        .await
+        .unwrap();
+    let (_, connection) = tls.get_ref();
+    let group = connection
+        .negotiated_key_exchange_group()
+        .expect("a finished handshake has a key exchange group")
+        .name();
+    let version = connection.protocol_version().unwrap();
+    let mut client = SmtpTestClient::new(tls);
+    let reply = client.command("EHLO client.example").await;
+    assert!(
+        reply.iter().any(|l| l == "250 AUTH PLAIN LOGIN"),
+        "{reply:?}"
+    );
+    (group, version)
+}
+
+#[test]
+fn the_provider_offers_post_quantum_key_exchange_first() {
+    let groups: Vec<_> = camelmailer_smtp::server::tls_provider()
+        .kx_groups
+        .iter()
+        .map(|group| group.name())
+        .collect();
+    assert_eq!(
+        groups,
+        vec![
+            rustls::NamedGroup::X25519MLKEM768,
+            rustls::NamedGroup::secp384r1,
+            rustls::NamedGroup::X25519,
+            rustls::NamedGroup::secp256r1,
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn starttls_between_our_client_and_server_negotiates_x25519mlkem768() {
+    // The client side uses the provider unchanged, exactly as the outbound
+    // SMTP client does.
+    let (group, version) = starttls_handshake(tls_connector()).await;
+    assert_eq!(group, rustls::NamedGroup::X25519MLKEM768);
+    assert_eq!(version, rustls::ProtocolVersion::TLSv1_3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_with_only_classical_groups_still_connects() {
+    use rustls::crypto::aws_lc_rs::kx_group;
+    let (group, _) = starttls_handshake(connector_with_groups(
+        &[kx_group::X25519, kx_group::SECP256R1],
+        None,
+    ))
+    .await;
+    assert_eq!(group, rustls::NamedGroup::X25519);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_classical_client_that_supports_p384_is_moved_to_p384() {
+    // rustls servers rank P-384 above X25519 whatever their configured group
+    // order is. This client sends only an X25519 key share, so the server
+    // answers with a HelloRetryRequest and the handshake completes on P-384.
+    use rustls::crypto::aws_lc_rs::kx_group;
+    let (group, _) = starttls_handshake(connector_with_groups(
+        &[kx_group::X25519, kx_group::SECP384R1],
+        None,
+    ))
+    .await;
+    assert_eq!(group, rustls::NamedGroup::secp384r1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_tls12_only_client_with_classical_groups_still_connects() {
+    use rustls::crypto::aws_lc_rs::kx_group;
+    let (group, version) = starttls_handshake(connector_with_groups(
+        &[kx_group::X25519, kx_group::SECP256R1],
+        Some(&[&rustls::version::TLS12]),
+    ))
+    .await;
+    assert_eq!(group, rustls::NamedGroup::X25519);
+    assert_eq!(version, rustls::ProtocolVersion::TLSv1_2);
 }

@@ -324,6 +324,9 @@ jobs:
           push-to-registry: true
 
   # ----------------------------------------------------------- .deb packages
+  # Built on Ubuntu 22.04 on purpose. aws-lc-rs (TLS) compiles C code that
+  # links against the build host's glibc; built on 24.04 the package needs
+  # glibc 2.38 and no longer installs on Debian 12 or Ubuntu 22.04.
   deb:
     name: deb (${{ matrix.arch }})
     needs: verify
@@ -332,9 +335,9 @@ jobs:
       matrix:
         include:
           - arch: amd64
-            runner: ubuntu-latest
+            runner: ubuntu-22.04
           - arch: arm64
-            runner: ubuntu-24.04-arm
+            runner: ubuntu-22.04-arm
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

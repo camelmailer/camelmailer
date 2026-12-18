@@ -432,25 +432,24 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyCert {
     }
 }
 
-/// The rustls crypto provider of this workspace: *ring*.
-///
-/// rustls 0.23.48 deprecates the *ring* provider because it has no
-/// post-quantum key exchange; aws-lc-rs has one but needs CMake and a C
-/// toolchain in every build, including the musl images. Moving to it is its
-/// own change, so the deprecation is allowed here, in one place per crate.
-#[allow(deprecated)]
-pub fn ring_provider() -> rustls::crypto::CryptoProvider {
-    rustls::crypto::ring::default_provider()
+/// The rustls crypto provider of this workspace: aws-lc-rs, which offers
+/// the hybrid post-quantum key exchange `X25519MLKEM768` first and the
+/// classical groups after it (see `camelmailer_smtp::server::tls_provider`).
+/// The first ClientHello carries an `X25519MLKEM768` and an `X25519` key
+/// share, so a receiving MTA without post-quantum support answers without a
+/// retry.
+pub fn tls_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::aws_lc_rs::default_provider()
 }
 
 fn tls_connector(mode: TlsMode) -> TlsConnector {
-    let provider = Arc::new(ring_provider());
-    let _ = ring_provider().install_default();
+    let provider = Arc::new(tls_provider());
+    let _ = tls_provider().install_default();
     let config = match mode {
         TlsMode::AcceptAny => {
-            rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(ring_provider()))
+            rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(tls_provider()))
                 .with_safe_default_protocol_versions()
-                .expect("ring supports the default protocol versions")
+                .expect("aws-lc-rs supports the default protocol versions")
                 .dangerous()
                 .with_custom_certificate_verifier(Arc::new(AcceptAnyCert(provider)))
                 .with_no_client_auth()
@@ -458,9 +457,9 @@ fn tls_connector(mode: TlsMode) -> TlsConnector {
         _ => {
             let mut roots = rustls::RootCertStore::empty();
             roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(ring_provider()))
+            rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(tls_provider()))
                 .with_safe_default_protocol_versions()
-                .expect("ring supports the default protocol versions")
+                .expect("aws-lc-rs supports the default protocol versions")
                 .with_root_certificates(roots)
                 .with_no_client_auth()
         }
