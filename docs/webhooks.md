@@ -28,7 +28,7 @@ time.
 | `MessageSent` | The recipient's mail server accepted the message. | `Sent` |
 | `MessageDelayed` | A delivery attempt got a temporary (4xx) failure and the message is scheduled for another try. | `SoftFail` |
 | `MessageDeliveryFailed` | Delivery failed for good: a hard (5xx) rejection, or the retry attempts were exhausted. | `HardFail` |
-| `MessageHeld` | An outgoing message was held before sending. Today this fires when the recipient is on the server's [suppression list](suppressions.md). | `Held` |
+| `MessageHeld` | An outgoing message was held before sending: the recipient is on the server's [suppression list](suppressions.md), or the server is in Development mode. | `Held` |
 | `MessageHoldCancelled` | Someone cancelled the hold on a held outgoing message (`POST /api/v2/server/messages/{id}/cancel`, a bulk `cancel`, or **Cancel hold** in the dashboard). The message stays in the history and is not sent. `payload.details` reads "The hold on this message has been removed without action." | `HoldCancelled` |
 | `MessageBounced` | A DSN received at the return path reported `Action: failed` and was correlated to the original outgoing message. Delay and successful-delivery DSNs do not fire this event. | `Bounced` on the original; `Processed` on the DSN |
 | `MessageLoaded` | A recipient loaded the open-tracking pixel. Fires on every load. | none (a `loads` row) |
@@ -70,7 +70,7 @@ The envelope fields:
 
 | Field | Type | Meaning |
 |---|---|---|
-| `event` | string | One of the eight event names above. |
+| `event` | string | One of the nine event names above. |
 | `timestamp` | integer | When the event was enqueued, Unix seconds. |
 | `uuid` | string | Unique per delivery. Also sent as the `X-CamelMailer-UUID` header, and stable across retries of the same event, so it doubles as an idempotency key. |
 | `payload.message.id` | integer | The message id (matches the id in the messages API and dashboard). |
@@ -83,7 +83,7 @@ The envelope fields:
 | `payload.message.tag` | string or null | The message's tag, if it has one. |
 | `payload.details` | string | A short human-readable reason. For `MessageSent` it is the remote server's acceptance line; for the failure and delay events it is the SMTP response; for `MessageHeld` it explains the hold; for `MessageHoldCancelled` it says the hold was removed without action. |
 
-The first four events use the common `message` and `details` payload above.
+The first five events use the common `message` and `details` payload above.
 The other four use Postal's message hash instead (`id`, `token`,
 `direction`, `message_id`, `to`, `from`, `subject`, `timestamp`,
 `spam_status`, `tag`). `MessageBounced` carries both correlated messages:

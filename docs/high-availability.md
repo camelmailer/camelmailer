@@ -264,7 +264,7 @@ SELECT pg_size_pretty(pg_total_relation_size('messages'));
 
 | Version | Migration | What it locks | Measured |
 |---|---|---|---|
-| Unreleased | `0058_messages_rcpt_to_lower` adds a stored lower-case copy of the recipient address to `messages` and indexes it, for the Recipients view and the `rcpt_to` filter | `messages`, for the whole migration | about 60 seconds for one million messages (1.5 GB) on our test machine, so roughly 40 seconds per GB |
+| 0.18.0 | `0058_messages_rcpt_to_lower` adds a stored lower-case copy of the recipient address to `messages` and indexes it, for the Recipients view and the `rcpt_to` filter | `messages`, for the whole migration | about 60 seconds for one million messages (1.5 GB) on our test machine, so roughly 40 seconds per GB |
 
 While it runs, every request that stores or reads a message waits for the
 lock: API sends and message lists, SMTP intake and delivery stall and carry
