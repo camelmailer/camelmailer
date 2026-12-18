@@ -15,6 +15,14 @@ integration tests) is green.
 
 ## [Unreleased]
 
+### Security
+
+- `serde_json` 1.0.157 (RUSTSEC-2026-0649, -0650, -0659), and `serde`,
+  `serde_core`, `serde_derive` and `pin-project-lite` off yanked releases.
+  RUSTSEC-2026-0620 (`curve25519-dalek`, AVX-512 backend) is accepted in
+  `deny.toml`: in the 4.1 line that backend is compiled only on nightly, and
+  Camelmailer builds on the pinned stable toolchain.
+
 ## [0.16.0] - 2026-11-15
 
 ### Added
