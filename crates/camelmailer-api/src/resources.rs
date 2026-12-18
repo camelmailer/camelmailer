@@ -60,8 +60,8 @@ pub(crate) fn dkim_public_key_b64(private_pem: &str) -> Option<String> {
     use base64::Engine;
     use rsa::pkcs1::DecodeRsaPrivateKey;
     use rsa::pkcs8::{DecodePrivateKey, EncodePublicKey};
-    let key = rsa::RsaPrivateKey::from_pkcs8_pem(private_pem)
-        .or_else(|_| rsa::RsaPrivateKey::from_pkcs1_pem(private_pem))
+    let key = rsa::PrivateKey::from_pkcs8_pem(private_pem)
+        .or_else(|_| rsa::PrivateKey::from_pkcs1_pem(private_pem))
         .ok()?;
     let der = key.to_public_key().to_public_key_der().ok()?;
     Some(base64::engine::general_purpose::STANDARD.encode(der.as_bytes()))
@@ -75,7 +75,7 @@ fn generate_dkim_key() -> Result<String, String> {
 /// A fresh RSA-2048 private key in PKCS#8 PEM form.
 pub(crate) fn generate_rsa_key() -> Result<String, String> {
     use rsa::pkcs8::EncodePrivateKey;
-    let key = rsa::RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)
+    let key = rsa::PrivateKey::new(&mut rand::rngs::SysRng, 2048)
         .map_err(|error| format!("could not generate an RSA key: {error}"))?;
     key.to_pkcs8_pem(rsa::pkcs8::LineEnding::LF)
         .map(|pem| pem.to_string())
@@ -3144,5 +3144,39 @@ pub(crate) async fn ip_addresses_destroy(
         ),
         Ok(None) => render_not_found(Some(&start)),
         Err(error) => render_store_error(Some(&start), error),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The DKIM `p=` value for a fixed key must not change: it is what
+    /// domain owners have published in DNS. The fixture is
+    /// `openssl pkey -pubout -outform DER | base64` of the same key.
+    #[test]
+    fn the_dkim_public_key_matches_openssl_for_pkcs8_and_pkcs1() {
+        let expected =
+            include_str!("../../camelmailer-worker/tests/fixtures/test_signing_key_spki.b64")
+                .trim();
+        let pkcs8 = include_str!("../../camelmailer-worker/tests/fixtures/test_signing_key.pem");
+        let pkcs1 =
+            include_str!("../../camelmailer-worker/tests/fixtures/test_signing_key_pkcs1.pem");
+        assert_eq!(dkim_public_key_b64(pkcs8).as_deref(), Some(expected));
+        assert_eq!(dkim_public_key_b64(pkcs1).as_deref(), Some(expected));
+        assert_eq!(dkim_public_key_b64("not a pem"), None);
+    }
+
+    /// New DKIM and installation keys stay RSA-2048 in PKCS#8 PEM.
+    #[test]
+    fn generated_keys_are_rsa_2048_pkcs8_pem() {
+        use rsa::pkcs8::DecodePrivateKey;
+        use rsa::traits::PublicKeyParts;
+        let pem = generate_rsa_key().unwrap();
+        assert!(pem.starts_with("-----BEGIN PRIVATE KEY-----\n"), "{pem}");
+        let key = rsa::PrivateKey::from_pkcs8_pem(&pem).unwrap();
+        assert_eq!(key.size() * 8, 2048);
+        assert_eq!(key.e_bytes().as_ref(), &[0x01, 0x00, 0x01]);
+        assert!(dkim_public_key_b64(&pem).is_some());
     }
 }

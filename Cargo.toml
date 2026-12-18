@@ -42,7 +42,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "for
 # drops it). aws-lc-sys builds C code, so builds need a C compiler (and CMake
 # on targets without pregenerated bindings, see README "From source").
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
-rsa = { version = "0.9", features = ["sha2"] }
+rsa = { version = "0.10", features = ["pkcs1v15"] }
 sha1 = "0.10"
 sha2 = "0.10"
 tower-http = { version = "0.7", default-features = false, features = ["cors"] }

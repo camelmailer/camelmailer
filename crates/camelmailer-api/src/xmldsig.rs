@@ -20,7 +20,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use roxmltree::{Document, Node, NodeId};
 use rsa::pkcs8::DecodePublicKey;
-use rsa::RsaPublicKey;
+use rsa::PublicKey;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
@@ -39,14 +39,14 @@ pub fn decode_base64(value: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Extract the RSA public key from an X.509 certificate in PEM form.
-pub fn public_key_from_certificate_pem(pem: &str) -> Result<RsaPublicKey, String> {
+pub fn public_key_from_certificate_pem(pem: &str) -> Result<PublicKey, String> {
     let der = pem_block(pem, "CERTIFICATE")?;
     let certificate = <x509_cert::Certificate as x509_cert::der::Decode>::from_der(&der)
         .map_err(|error| format!("invalid X.509 certificate: {error}"))?;
     let spki =
         x509_cert::der::Encode::to_der(certificate.tbs_certificate().subject_public_key_info())
             .map_err(|error| format!("invalid certificate key: {error}"))?;
-    RsaPublicKey::from_public_key_der(&spki)
+    PublicKey::from_public_key_der(&spki)
         .map_err(|error| format!("the certificate does not carry an RSA key: {error}"))
 }
 
@@ -102,7 +102,7 @@ fn inclusive_prefixes(node: Node) -> Vec<String> {
 pub fn verify_enveloped_signature(
     document: &Document,
     element: Node,
-    public_key: &RsaPublicKey,
+    public_key: &PublicKey,
 ) -> Result<(), String> {
     let signature =
         direct_signature(element).ok_or("the element does not carry an XML signature")?;
@@ -197,7 +197,7 @@ pub fn verify_enveloped_signature(
 
     use rsa::pkcs1v15::{Signature, VerifyingKey};
     use rsa::signature::Verifier;
-    let verifying_key = VerifyingKey::<Sha256>::new(public_key.clone());
+    let verifying_key = VerifyingKey::<rsa::sha2::Sha256>::new(public_key.clone());
     let signature = Signature::try_from(signature_value.as_slice())
         .map_err(|error| format!("malformed signature value: {error}"))?;
     verifying_key
@@ -391,12 +391,12 @@ mod tests {
     use super::*;
     use rsa::pkcs1v15::SigningKey;
     use rsa::signature::{SignatureEncoding, Signer};
-    use rsa::RsaPrivateKey;
+    use rsa::PrivateKey;
     use std::sync::OnceLock;
 
-    fn test_key() -> &'static RsaPrivateKey {
-        static KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
-        KEY.get_or_init(|| RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap())
+    fn test_key() -> &'static PrivateKey {
+        static KEY: OnceLock<PrivateKey> = OnceLock::new();
+        KEY.get_or_init(|| PrivateKey::new(&mut rand::rngs::SysRng, 2048).unwrap())
     }
 
     fn c14n_str(xml: &str) -> String {
@@ -488,7 +488,7 @@ mod tests {
              </ds:Reference>\
              </ds:SignedInfo>"
         );
-        let signing_key = SigningKey::<Sha256>::new(test_key().clone());
+        let signing_key = SigningKey::<rsa::sha2::Sha256>::new(test_key().clone());
         let signature = STANDARD.encode(signing_key.sign(signed_info.as_bytes()).to_bytes());
         let signature_element = format!(
             "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">{signed_info}\
@@ -521,7 +521,7 @@ mod tests {
     fn a_foreign_key_fails_the_signature() {
         let xml = signed_document(false);
         let doc = Document::parse(&xml).unwrap();
-        let other = RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048)
+        let other = PrivateKey::new(&mut rand::rngs::SysRng, 2048)
             .unwrap()
             .to_public_key();
         let error = verify_enveloped_signature(&doc, doc.root_element(), &other).unwrap_err();

@@ -11,11 +11,11 @@ yanked = "deny"
 # Advisories without a fixed release. Each entry names why it is accepted and
 # what clears it; review on every release.
 ignore = [
-    # rsa 0.9 (Marvin timing side channel), fixed in rsa 0.10. JWT verification
-    # uses rsa 0.10 since jsonwebtoken 12. The workspace still uses rsa 0.9
-    # directly (DKIM, webhooks, SAML) and webauthn-rs pulls it through
-    # crypto-glue 0.1. Clears when both move to rsa 0.10.
-    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 still used directly and by webauthn-rs" },
+    # rsa 0.9 (Marvin timing side channel), fixed in rsa 0.10. Camelmailer's
+    # own RSA code (DKIM, webhook signatures, SAML, JWT verification) uses
+    # rsa 0.10. webauthn-rs still pulls rsa 0.9 through crypto-glue 0.1.
+    # Clears when webauthn-rs moves to crypto-glue 0.2.
+    { id = "RUSTSEC-2023-0071", reason = "rsa 0.9 only via webauthn-rs -> crypto-glue 0.1" },
     # crypto-bigint 0.5 via webauthn-rs -> crypto-glue 0.1 -> elliptic-curve
     # 0.13. Clears when webauthn-rs moves to crypto-glue 0.2.
     { id = "RUSTSEC-2026-0387", reason = "pinned by webauthn-rs, no upgrade path" },

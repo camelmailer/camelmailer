@@ -2130,7 +2130,7 @@ async fn webhook_payloads_are_signed_and_verifiable() {
         .unwrap();
     let pem = std::fs::read_to_string(signing_key_path()).unwrap();
     let signer = camelmailer_worker::Signer::from_pem(&pem).unwrap();
-    let verifying_key = rsa::pkcs1v15::VerifyingKey::<sha2::Sha256>::new(signer.public_key());
+    let verifying_key = rsa::pkcs1v15::VerifyingKey::<rsa::sha2::Sha256>::new(signer.public_key());
     let signature = rsa::pkcs1v15::Signature::try_from(signature_bytes.as_slice()).unwrap();
     verifying_key.verify(body.as_bytes(), &signature).unwrap();
 

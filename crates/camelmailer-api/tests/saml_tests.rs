@@ -12,7 +12,7 @@ use camelmailer_core::{AdminStore, AuthStore, MemoryStore, NewUser};
 use chrono::{DateTime, Duration, Utc};
 use http_body_util::BodyExt;
 use rsa::pkcs8::EncodePrivateKey;
-use rsa::RsaPrivateKey;
+use rsa::PrivateKey;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::io::Read;
@@ -23,15 +23,15 @@ const ACS: &str = "https://postal.example.com/api/v2/auth/saml/acs";
 const AUDIENCE: &str = "https://postal.example.com";
 
 /// One RSA key for the whole test binary (keygen is slow in debug builds).
-fn idp_key() -> &'static RsaPrivateKey {
-    static KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
-    KEY.get_or_init(|| RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap())
+fn idp_key() -> &'static PrivateKey {
+    static KEY: OnceLock<PrivateKey> = OnceLock::new();
+    KEY.get_or_init(|| PrivateKey::new(&mut rand::rngs::SysRng, 2048).unwrap())
 }
 
 /// A different key whose signatures must be rejected.
-fn foreign_key() -> &'static RsaPrivateKey {
-    static KEY: OnceLock<RsaPrivateKey> = OnceLock::new();
-    KEY.get_or_init(|| RsaPrivateKey::new(&mut rsa::rand_core::OsRng, 2048).unwrap())
+fn foreign_key() -> &'static PrivateKey {
+    static KEY: OnceLock<PrivateKey> = OnceLock::new();
+    KEY.get_or_init(|| PrivateKey::new(&mut rand::rngs::SysRng, 2048).unwrap())
 }
 
 /// Self-signed X.509 certificate for `idp_key()`, as configured PEM.
@@ -60,7 +60,7 @@ struct ResponseOptions {
     not_before: DateTime<Utc>,
     not_on_or_after: DateTime<Utc>,
     signed: bool,
-    signer: &'static RsaPrivateKey,
+    signer: &'static PrivateKey,
 }
 
 impl ResponseOptions {
@@ -133,7 +133,7 @@ fn build_response(options: &ResponseOptions) -> String {
         );
         use rsa::pkcs1v15::SigningKey;
         use rsa::signature::{SignatureEncoding, Signer};
-        let signing_key = SigningKey::<Sha256>::new(options.signer.clone());
+        let signing_key = SigningKey::<rsa::sha2::Sha256>::new(options.signer.clone());
         let signature = STANDARD.encode(signing_key.sign(signed_info.as_bytes()).to_bytes());
         let signature_element = format!(
             "<ds:Signature xmlns:ds=\"http://www.w3.org/2000/09/xmldsig#\">{signed_info}\

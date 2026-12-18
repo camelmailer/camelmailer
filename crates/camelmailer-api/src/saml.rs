@@ -109,7 +109,7 @@ fn urlencode(value: &str) -> String {
 
 /// Load the configured IdP certificate (inline PEM or a file path) and
 /// extract its RSA public key.
-fn idp_public_key(state: &ApiState) -> Result<rsa::RsaPublicKey, String> {
+fn idp_public_key(state: &ApiState) -> Result<rsa::PublicKey, String> {
     let configured = state
         .config
         .saml
@@ -545,7 +545,7 @@ fn parse_instant(value: &str) -> Result<DateTime<Utc>, String> {
 /// the full checklist) and extract the identity it asserts.
 pub(crate) fn validate_response(
     xml: &str,
-    public_key: &rsa::RsaPublicKey,
+    public_key: &rsa::PublicKey,
     sp_entity_id: &str,
     acs: &str,
     now: DateTime<Utc>,

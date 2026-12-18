@@ -44,6 +44,16 @@ integration tests) is green.
   delivery. Two Camelmailer installations, and any peer that supports it,
   agree on it. Peers without it fall back to P-384, X25519 or P-256 as
   before. See docs/configuration.md.
+### Security
+
+- **RSA signing moves to rsa 0.10.** DKIM signatures, webhook signatures
+  (`X-CamelMailer-Signature`), SAML response verification and the generated
+  DKIM and installation keys now use rsa 0.10, which fixes the Marvin timing
+  side channel (RUSTSEC-2023-0071). Signatures are byte for byte the same as
+  before: tests compare them with fixtures recorded from the previous code
+  and checked with openssl. Stored keys in PKCS#8 and PKCS#1 PEM keep
+  loading, and new keys are still RSA-2048 in PKCS#8 PEM. rsa 0.9 remains in
+  the dependency tree only through webauthn-rs.
 
 ## [0.18.0] - 2026-12-18
 
