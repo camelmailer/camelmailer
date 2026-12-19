@@ -15,6 +15,25 @@ integration tests) is green.
 
 ## [Unreleased]
 
+### Changed
+
+- **Behaviour change: the delivery worker enforces the server's tracking
+  toggles.** `track_clicks` and `track_opens` on a mail server were stored,
+  editable in the dashboard and surfaced on the API, but the worker's
+  tracking pass rewrote links and injected the open pixel of every outgoing
+  HTML message regardless of them — docs/tracking.md carried an "honest
+  note" warning about exactly this. The worker now reads the toggles for
+  every message: links are rewritten to `/track/c/…` redirects only while
+  the server tracks clicks, the open pixel is injected only while it tracks
+  opens, and with both off the message goes out byte for byte unchanged
+  with no click or open tokens registered at all. A server record that
+  cannot be read is treated as tracking-off. Installations that relied on
+  open or click tracking must switch the toggles on for their servers —
+  in the dashboard's server settings, or with
+  `PATCH /api/v2/admin/organizations/{permalink}/servers/{server}` and
+  `"track_opens": true, "track_clicks": true`. New servers start with both
+  toggles off, so tracking stays off until enabled. See docs/tracking.md.
+
 ## [0.19.0] - 2026-12-18
 
 ### Changed

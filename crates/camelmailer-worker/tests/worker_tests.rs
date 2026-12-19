@@ -2592,6 +2592,24 @@ fn html_outgoing(server_id: camelmailer_core::Id) -> QueuedMessage {
     message
 }
 
+/// Write the server's tracking toggles, mirroring what the server settings
+/// API persists.
+async fn set_tracking_toggles(
+    store: &PgStore,
+    server: &camelmailer_core::Server,
+    track_opens: bool,
+    track_clicks: bool,
+) {
+    let mut server = server.clone();
+    server.track_opens = track_opens;
+    server.track_clicks = track_clicks;
+    store.update_server(server).await.unwrap();
+}
+
+async fn enable_tracking(store: &PgStore, server: &camelmailer_core::Server) {
+    set_tracking_toggles(store, server, true, true).await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn html_outgoing_mail_gets_click_links_rewritten_and_an_open_pixel() {
     use axum::body::Body;
@@ -2622,6 +2640,8 @@ async fn html_outgoing_mail_gets_click_links_rewritten_and_an_open_pixel() {
         .insert_message(&html_outgoing(s.server.id))
         .await
         .unwrap();
+
+    enable_tracking(&s.store, &s.server).await;
 
     let mut config = worker_config(smtp.port);
     config.camelmailer.web_protocol = "https".into();
@@ -2737,6 +2757,10 @@ async fn signed_html_mail_is_not_rewritten_for_tracking() {
         .to_vec();
     let message_id = s.sink.insert_message(&message).await.unwrap();
 
+    // Tracking is on for this server, so only the signature guard can be
+    // what keeps the body untouched.
+    enable_tracking(&s.store, &s.server).await;
+
     let mut config = worker_config(smtp.port);
     config.camelmailer.web_protocol = "https".into();
     config.dns.track_domain = "track.example.com".into();
@@ -2759,6 +2783,59 @@ async fn signed_html_mail_is_not_rewritten_for_tracking() {
         .unwrap();
     assert_eq!(clicks, 0);
     assert_eq!(opens, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_server_tracking_toggles_gate_links_and_pixel() {
+    let base = require_db!();
+    let (_db, pool) = test_pool(&base).await;
+    let s = setup(pool).await;
+    let smtp = mock_smtp("250 Accepted").await;
+
+    let mut config = worker_config(smtp.port);
+    config.camelmailer.web_protocol = "https".into();
+    config.dns.track_domain = "track.example.com".into();
+    let worker = Worker::new(&config, s.store.clone());
+
+    // Both toggles off (the default): the HTML goes out untouched and no
+    // click or open tokens are registered for it.
+    s.sink
+        .insert_message(&html_outgoing(s.server.id))
+        .await
+        .unwrap();
+    worker.process_next().await.unwrap().unwrap();
+    let seen = smtp.received.lock().unwrap().clone();
+    let body = seen.join("\n");
+    assert!(!body.contains("track.example.com/track/c/"));
+    assert!(!body.contains("/track/o/"));
+    assert!(body.contains("href=\"https://example.com/offer\""));
+
+    // Clicks only: links are rewritten, but no pixel is injected.
+    let before = smtp.received.lock().unwrap().len();
+    set_tracking_toggles(&s.store, &s.server, false, true).await;
+    s.sink
+        .insert_message(&html_outgoing(s.server.id))
+        .await
+        .unwrap();
+    worker.process_next().await.unwrap().unwrap();
+    let seen = smtp.received.lock().unwrap().clone();
+    let body = seen[before..].join("\n");
+    assert!(body.contains("https://track.example.com/track/c/"));
+    assert!(!body.contains("/track/o/"));
+
+    // Opens only: the pixel is injected, but the links stay as they were.
+    let before = smtp.received.lock().unwrap().len();
+    set_tracking_toggles(&s.store, &s.server, true, false).await;
+    s.sink
+        .insert_message(&html_outgoing(s.server.id))
+        .await
+        .unwrap();
+    worker.process_next().await.unwrap().unwrap();
+    let seen = smtp.received.lock().unwrap().clone();
+    let body = seen[before..].join("\n");
+    assert!(body.contains("https://track.example.com/track/o/"));
+    assert!(!body.contains("track.example.com/track/c/"));
+    assert!(body.contains("href=\"https://example.com/offer\""));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

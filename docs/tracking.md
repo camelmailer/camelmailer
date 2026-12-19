@@ -59,14 +59,13 @@ The dashboard exposes the same two toggles on the server settings page.
 There is one granularity here: the mail server. Individual messages and
 [streams](streams.md) inherit the server's setting.
 
-> **Honest note on the current build.** The two flags are stored and
-> editable, and they surface everywhere a server is shown. The delivery
-> worker's tracking pass, however, rewrites the HTML of **every**
-> outgoing message that has an HTML part, without yet reading these
-> per-server flags. Treat the toggles as the intended control surface and
-> verify behaviour against your own installation before relying on them
-> to suppress tracking. To be certain a message carries no tracking
-> today, send it as text only, or run the server in privacy mode (below).
+The delivery worker applies exactly this: links are rewritten to tracking
+redirects only while the server tracks clicks, and the open pixel is only
+injected while it tracks opens. Nothing is recorded for a disabled
+technique — no click or open tokens are registered for such a message at
+all. New servers start with both toggles off, so tracking stays off until
+you enable it; an existing installation that wants engagement analytics
+turns the toggles on.
 
 ## The tracking domain
 
@@ -305,8 +304,9 @@ User-Agent. For an EU-focused deployment, weigh that against your legal
 basis and disclosures before enabling it. Several controls help:
 
 - **Disable per server.** Set `track_opens` and `track_clicks` to
-  `false` on the mail server (see the honest note above about the current
-  worker behaviour).
+  `false` on the mail server (the default for new servers): the worker
+  then neither rewrites links nor injects the pixel, and registers no
+  tracking tokens at all.
 - **Send text only.** A message with a text body and no HTML part is
   never rewritten and produces no events.
 - **Privacy mode.** A server in `privacy_mode` does not retain message

@@ -2214,8 +2214,8 @@ impl Worker {
     }
 
     /// Register tracking tokens and rewrite the HTML body of an outgoing
-    /// message. No-op for non-HTML messages. Returns the (possibly
-    /// rewritten) raw message.
+    /// message. No-op for non-HTML messages and when the server has the
+    /// technique switched off. Returns the (possibly rewritten) raw message.
     async fn apply_tracking(&self, message: &StoredMessage) -> Result<Vec<u8>, sqlx::Error> {
         // Never rewrite a cryptographically signed message: injecting the open
         // pixel or rewriting a link would invalidate an S/MIME, PGP/MIME or
@@ -2230,6 +2230,25 @@ impl Worker {
             return Ok(message.raw_message.clone());
         };
 
+        // The server's tracking toggles are the master switch: links are
+        // only rewritten while the server tracks clicks, and the open pixel
+        // is only injected while it tracks opens. A server that cannot be
+        // read (or no longer exists) leaves the message untouched — tracking
+        // stays off unless the toggles say otherwise.
+        let Some(server) = self
+            .store
+            .server_async(message.server_id)
+            .await
+            .map_err(|error| sqlx::Error::Protocol(error.to_string()))?
+        else {
+            return Ok(message.raw_message.clone());
+        };
+        let track_clicks = server.track_clicks;
+        let track_opens = server.track_opens;
+        if !track_clicks && !track_opens {
+            return Ok(message.raw_message.clone());
+        }
+
         // Per-server track domains take precedence over the installation-wide
         // `dns.track_domain`; a lookup failure falls back to the global base
         // rather than failing the delivery.
@@ -2242,41 +2261,45 @@ impl Worker {
                 .unwrap_or_else(|| self.tracking_base_url.clone());
 
         // register a link + click token for every rewritten URL
-        let mut pending_links: Vec<String> = Vec::new();
-        let (rewritten, urls) = tracking::rewrite_links(&body, |url| {
-            pending_links.push(url.to_string());
-            format!("__CM_CLICK_{}__", pending_links.len() - 1)
-        });
-        let _ = urls;
+        let mut rewritten = body.clone();
+        if track_clicks {
+            let mut pending_links: Vec<String> = Vec::new();
+            let (linked, urls) = tracking::rewrite_links(&body, |url| {
+                pending_links.push(url.to_string());
+                format!("__CM_CLICK_{}__", pending_links.len() - 1)
+            });
+            let _ = urls;
+            rewritten = linked;
 
-        let mut click_tokens = Vec::with_capacity(pending_links.len());
-        for url in &pending_links {
-            let (link_id, _) = self
-                .sink
-                .create_link(message.server_id, message.id, url)
-                .await?;
-            let token = self
-                .store
-                .create_click_token(message.server_id, message.id, link_id, url)
-                .await?;
-            click_tokens.push(token);
-        }
-
-        let mut rewritten = rewritten;
-        for (index, token) in click_tokens.iter().enumerate() {
-            rewritten = rewritten.replace(
-                &format!("__CM_CLICK_{index}__"),
-                &format!("{tracking_base_url}/track/c/{token}"),
-            );
+            let mut click_tokens = Vec::with_capacity(pending_links.len());
+            for url in &pending_links {
+                let (link_id, _) = self
+                    .sink
+                    .create_link(message.server_id, message.id, url)
+                    .await?;
+                let token = self
+                    .store
+                    .create_click_token(message.server_id, message.id, link_id, url)
+                    .await?;
+                click_tokens.push(token);
+            }
+            for (index, token) in click_tokens.iter().enumerate() {
+                rewritten = rewritten.replace(
+                    &format!("__CM_CLICK_{index}__"),
+                    &format!("{tracking_base_url}/track/c/{token}"),
+                );
+            }
         }
 
         // open-tracking pixel
-        let open_token = self
-            .store
-            .create_open_token(message.server_id, message.id)
-            .await?;
-        let pixel_url = format!("{tracking_base_url}/track/o/{open_token}.gif");
-        let rewritten = tracking::inject_open_pixel(&rewritten, &pixel_url);
+        if track_opens {
+            let open_token = self
+                .store
+                .create_open_token(message.server_id, message.id)
+                .await?;
+            let pixel_url = format!("{tracking_base_url}/track/o/{open_token}.gif");
+            rewritten = tracking::inject_open_pixel(&rewritten, &pixel_url);
+        }
 
         Ok(tracking::with_html(&message.raw_message, &rewritten)
             .unwrap_or_else(|| message.raw_message.clone()))
