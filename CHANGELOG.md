@@ -15,6 +15,8 @@ integration tests) is green.
 
 ## [Unreleased]
 
+## [0.20.0] - 2026-12-20
+
 ### Changed
 
 - **Behaviour change: the server's tracking toggles now take effect.**
