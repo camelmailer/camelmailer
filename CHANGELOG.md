@@ -15,6 +15,35 @@ integration tests) is green.
 
 ## [Unreleased]
 
+### Changed
+
+- **Behaviour change: the server's tracking toggles now take effect.**
+  `track_opens` and `track_clicks` were stored and editable, but the worker
+  ignored them and tracked every outgoing HTML message. Now links are
+  rewritten only while the server tracks clicks, and the open pixel is added
+  only while it tracks opens. With both off the HTML goes out unchanged and
+  no tracking tokens are created.
+
+  **Before upgrading:** both toggles are off unless somebody switched them
+  on, so servers that never did stop recording opens and clicks, and
+  `MessageLoaded` and `MessageLinkClicked` webhooks stop for new mail. To keep
+  tracking, switch the toggles on in the server settings or with
+  `PATCH /api/v2/admin/organizations/{permalink}/servers/{server}` and
+  `{"track_opens": true, "track_clicks": true}`. This also works before the
+  upgrade. Links in mail that was already sent keep working.
+
+### Added
+
+- **Dashboard: a note when tracking is off.** Server statistics and campaign
+  dashboards say so when opens or clicks are not recorded, with a link to the
+  server settings, so a 0 % open rate is not mistaken for unread mail.
+
+### Fixed
+
+- **Documentation:** `docs/tracking.md` no longer lists privacy mode as a way
+  to turn tracking off. It only affects access to message content and the
+  client details in the `Received` header.
+
 ## [0.19.0] - 2026-12-18
 
 ### Changed

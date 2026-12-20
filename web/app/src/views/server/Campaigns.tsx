@@ -21,6 +21,7 @@ import { toast } from "sonner"
 import { formatDate, PageHeader } from "@/components/shared"
 import { Page } from "@/components/page"
 import { EmptyState } from "@/components/empty-state"
+import { TrackingNote } from "@/components/tracking-note"
 import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card, CardContent } from "@/components/ui/card"
@@ -1035,7 +1036,10 @@ export function CampaignDetailPage({
           </TabsList>
 
           <TabsContent value="dashboard">
-            <CampaignDashboard campaign={c} stats={s} loading={query.isLoading} />
+            <div className="grid gap-4">
+              <TrackingNote org={org} server={server} />
+              <CampaignDashboard campaign={c} stats={s} loading={query.isLoading} />
+            </div>
           </TabsContent>
 
           <TabsContent value="recipients">

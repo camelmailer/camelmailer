@@ -39,8 +39,8 @@ or US-ASCII is not tracked rather than risk garbling it.
 ## Turning tracking on
 
 Tracking is configured **per mail server**. A server carries two
-booleans, `track_opens` and `track_clicks`, the defaults for mail it
-sends over the HTTP API. Read them on the server record and set them
+booleans, `track_opens` and `track_clicks`, which apply to all mail it
+sends, over the HTTP API and over SMTP. Read them on the server record and set them
 through the management API:
 
 ```bash
@@ -59,14 +59,14 @@ The dashboard exposes the same two toggles on the server settings page.
 There is one granularity here: the mail server. Individual messages and
 [streams](streams.md) inherit the server's setting.
 
-> **Honest note on the current build.** The two flags are stored and
-> editable, and they surface everywhere a server is shown. The delivery
-> worker's tracking pass, however, rewrites the HTML of **every**
-> outgoing message that has an HTML part, without yet reading these
-> per-server flags. Treat the toggles as the intended control surface and
-> verify behaviour against your own installation before relying on them
-> to suppress tracking. To be certain a message carries no tracking
-> today, send it as text only, or run the server in privacy mode (below).
+The delivery worker reads the toggles when it sends a message: links are
+rewritten only while the server tracks clicks, and the open pixel is added
+only while it tracks opens. A technique that is off creates no tokens and
+records nothing. Links in mail sent earlier keep working. New servers start
+with both toggles off.
+
+> Up to 0.19 the worker ignored the toggles and tracked every HTML message.
+> If you rely on opens or clicks, switch the toggles on before you upgrade.
 
 ## The tracking domain
 
@@ -305,16 +305,18 @@ User-Agent. For an EU-focused deployment, weigh that against your legal
 basis and disclosures before enabling it. Several controls help:
 
 - **Disable per server.** Set `track_opens` and `track_clicks` to
-  `false` on the mail server (see the honest note above about the current
-  worker behaviour).
+  `false` on the mail server (the default for new servers): the worker
+  then neither rewrites links nor injects the pixel, and registers no
+  tracking tokens at all.
 - **Send text only.** A message with a text body and no HTML part is
   never rewritten and produces no events.
-- **Privacy mode.** A server in `privacy_mode` does not retain message
-  content: the raw MIME endpoint answers `404 NotAvailable` and the
-  dashboard hides message bodies.
 - The open pixel is served with `Cache-Control: no-store` and the
   endpoint keeps token validity opaque, so tracking URLs cannot be probed
   for whether a given message exists.
+
+Privacy mode (`privacy_mode`) is a separate setting and does not stop
+tracking. It blocks access to the raw message and leaves the client details
+out of the `Received` header.
 
 ## Tracking in local development
 
