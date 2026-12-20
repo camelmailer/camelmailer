@@ -15,6 +15,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
 import { ChartContainer, type ChartConfig } from "@/components/ui/chart"
 import { EmptyState } from "@/components/empty-state"
+import { TrackingNote } from "@/components/tracking-note"
 import { adminApi } from "@/lib/api"
 import {
   bounceBreakdown,
@@ -352,6 +353,7 @@ export function Statistics({ org, server }: { org: string; server: string }) {
                 <Num value={formatPct(ratePct(s.unique_clicks, s.sent))} tone="info" /> click
                 rate).
               </p>
+              <TrackingNote org={org} server={server} />
             </CardContent>
           </Card>
 

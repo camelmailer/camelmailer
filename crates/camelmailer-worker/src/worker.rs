@@ -2232,9 +2232,9 @@ impl Worker {
 
         // The server's tracking toggles are the master switch: links are
         // only rewritten while the server tracks clicks, and the open pixel
-        // is only injected while it tracks opens. A server that cannot be
-        // read (or no longer exists) leaves the message untouched — tracking
-        // stays off unless the toggles say otherwise.
+        // is only injected while it tracks opens. A server that no longer
+        // exists tracks nothing. A failed read is an error, like the
+        // development-mode check: the message stays queued and is retried.
         let Some(server) = self
             .store
             .server_async(message.server_id)

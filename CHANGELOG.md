@@ -17,22 +17,32 @@ integration tests) is green.
 
 ### Changed
 
-- **Behaviour change: the delivery worker enforces the server's tracking
-  toggles.** `track_clicks` and `track_opens` on a mail server were stored,
-  editable in the dashboard and surfaced on the API, but the worker's
-  tracking pass rewrote links and injected the open pixel of every outgoing
-  HTML message regardless of them — docs/tracking.md carried an "honest
-  note" warning about exactly this. The worker now reads the toggles for
-  every message: links are rewritten to `/track/c/…` redirects only while
-  the server tracks clicks, the open pixel is injected only while it tracks
-  opens, and with both off the message goes out byte for byte unchanged
-  with no click or open tokens registered at all. A server record that
-  cannot be read is treated as tracking-off. Installations that relied on
-  open or click tracking must switch the toggles on for their servers —
-  in the dashboard's server settings, or with
+- **Behaviour change: the server's tracking toggles now take effect.**
+  `track_opens` and `track_clicks` were stored and editable, but the worker
+  ignored them and tracked every outgoing HTML message. Now links are
+  rewritten only while the server tracks clicks, and the open pixel is added
+  only while it tracks opens. With both off the HTML goes out unchanged and
+  no tracking tokens are created.
+
+  **Before upgrading:** both toggles are off unless somebody switched them
+  on, so servers that never did stop recording opens and clicks, and
+  `MessageLoaded` and `MessageLinkClicked` webhooks stop for new mail. To keep
+  tracking, switch the toggles on in the server settings or with
   `PATCH /api/v2/admin/organizations/{permalink}/servers/{server}` and
-  `"track_opens": true, "track_clicks": true`. New servers start with both
-  toggles off, so tracking stays off until enabled. See docs/tracking.md.
+  `{"track_opens": true, "track_clicks": true}`. This also works before the
+  upgrade. Links in mail that was already sent keep working.
+
+### Added
+
+- **Dashboard: a note when tracking is off.** Server statistics and campaign
+  dashboards say so when opens or clicks are not recorded, with a link to the
+  server settings, so a 0 % open rate is not mistaken for unread mail.
+
+### Fixed
+
+- **Documentation:** `docs/tracking.md` no longer lists privacy mode as a way
+  to turn tracking off. It only affects access to message content and the
+  client details in the `Received` header.
 
 ## [0.19.0] - 2026-12-18
 

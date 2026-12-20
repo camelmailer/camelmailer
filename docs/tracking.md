@@ -39,8 +39,8 @@ or US-ASCII is not tracked rather than risk garbling it.
 ## Turning tracking on
 
 Tracking is configured **per mail server**. A server carries two
-booleans, `track_opens` and `track_clicks`, the defaults for mail it
-sends over the HTTP API. Read them on the server record and set them
+booleans, `track_opens` and `track_clicks`, which apply to all mail it
+sends, over the HTTP API and over SMTP. Read them on the server record and set them
 through the management API:
 
 ```bash
@@ -59,13 +59,14 @@ The dashboard exposes the same two toggles on the server settings page.
 There is one granularity here: the mail server. Individual messages and
 [streams](streams.md) inherit the server's setting.
 
-The delivery worker applies exactly this: links are rewritten to tracking
-redirects only while the server tracks clicks, and the open pixel is only
-injected while it tracks opens. Nothing is recorded for a disabled
-technique — no click or open tokens are registered for such a message at
-all. New servers start with both toggles off, so tracking stays off until
-you enable it; an existing installation that wants engagement analytics
-turns the toggles on.
+The delivery worker reads the toggles when it sends a message: links are
+rewritten only while the server tracks clicks, and the open pixel is added
+only while it tracks opens. A technique that is off creates no tokens and
+records nothing. Links in mail sent earlier keep working. New servers start
+with both toggles off.
+
+> Up to 0.19 the worker ignored the toggles and tracked every HTML message.
+> If you rely on opens or clicks, switch the toggles on before you upgrade.
 
 ## The tracking domain
 
@@ -309,12 +310,13 @@ basis and disclosures before enabling it. Several controls help:
   tracking tokens at all.
 - **Send text only.** A message with a text body and no HTML part is
   never rewritten and produces no events.
-- **Privacy mode.** A server in `privacy_mode` does not retain message
-  content: the raw MIME endpoint answers `404 NotAvailable` and the
-  dashboard hides message bodies.
 - The open pixel is served with `Cache-Control: no-store` and the
   endpoint keeps token validity opaque, so tracking URLs cannot be probed
   for whether a given message exists.
+
+Privacy mode (`privacy_mode`) is a separate setting and does not stop
+tracking. It blocks access to the raw message and leaves the client details
+out of the `Received` header.
 
 ## Tracking in local development
 

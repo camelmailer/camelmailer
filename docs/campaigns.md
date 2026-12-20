@@ -276,7 +276,8 @@ curl -s "$API/api/v2/server/campaigns/42" -H "X-Server-API-Key: $SERVER_KEY"
 | `unsubscribed` | Stream-scoped `unsubscribe`/`complaint` suppressions created at or after the campaign's `created_at`. |
 
 `opened` and `clicked` come from Camelmailer's open and click tracking, so
-they populate only for streams and messages where tracking is enabled. See
+they populate only while the sending server has `track_opens` and
+`track_clicks` switched on. See
 [Tracking](tracking.md) for how opens and clicks are recorded, and
 [Suppressions](suppressions.md) for how unsubscribes and complaints feed
 the `unsubscribed` figure. Campaign volume also shows up in the server-wide
