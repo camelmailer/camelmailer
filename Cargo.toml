@@ -67,7 +67,7 @@ base64 = "0.23"
 mail-builder = "2"
 mailparse = "0.19"
 rand = "0.10"
-hmac = "0.12"
+hmac = "0.13"
 md-5 = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "serde"] }
 ipnet = "2"
