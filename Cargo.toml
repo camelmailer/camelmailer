@@ -43,7 +43,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "for
 # on targets without pregenerated bindings, see README "From source").
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
 rsa = { version = "0.10", features = ["pkcs1v15"] }
-sha1 = "0.10"
+sha1 = "0.11"
 sha2 = "0.10"
 tower-http = { version = "0.7", default-features = false, features = ["cors"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "tls12"] }
