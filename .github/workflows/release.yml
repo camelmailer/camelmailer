@@ -352,7 +352,7 @@ jobs:
         with:
           key: ${{ matrix.runner }}
 
-      - uses: taiki-e/install-action@b581dad4aab2de49d9f6c9a8dfadeeef765c8960 # v2.90.13
+      - uses: taiki-e/install-action@17db32337b3715288dea8304bf85edea507ed2df # v2.91.4
         with:
           tool: cargo-deb
 
@@ -406,7 +406,7 @@ jobs:
           cat /tmp/notes.md
 
       - name: Create release
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60 # v3.0.5
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5 # v3.0.6
         with:
           name: Camelmailer ${{ github.ref_name }}
           body_path: /tmp/notes.md
