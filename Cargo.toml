@@ -54,7 +54,7 @@ webpki-roots = "1"
 webauthn-rs = { version = "=0.6.1-dev", features = ["danger-allow-state-serialisation"] }
 webauthn-rs-proto = "=0.6.1-dev"
 webauthn-authenticator-rs = { version = "=0.6.1-dev", features = ["softpasskey"] }
-sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "chrono"] }
+sqlx = { version = "0.9", default-features = false, features = ["runtime-tokio", "postgres", "migrate", "macros", "chrono"] }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
